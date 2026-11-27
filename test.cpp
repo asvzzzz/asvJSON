@@ -28097,6 +28097,195 @@ TEST(testToDotenv) {
   }
 }
 
+// INI feature matrix: the documented line forms, the repeated-key ARRAY rule
+// (not last-wins), section / array-table scoping and the named conflicts, the
+// encoder's shapes and their exact re-read, and the comment/typing behaviour.
+TEST(testIniFeatureMatrix) {
+	auto dec = [](const char* src, const char* want) {
+		asvJSON j;
+		ASSERT(j.fromINI(std::string_view(src)));
+		ASSERT_EQ(j.serialize(), std::string(want));
+	};
+	auto decFail = [](const char* src, const char* frag) {
+		asvJSON j;
+		ASSERT(!j.fromINI(std::string_view(src)));
+		ASSERT(j.getLastError().find(frag) != std::string::npos);
+	};
+	auto rt = [](const char* json) {   // encode -> decode: same tree, byte-stable
+		asvJSON j;
+		ASSERT(j.parse(std::string(json)));
+		std::string e1 = j.toINI();
+		asvJSON d;
+		ASSERT(d.fromINI(std::string_view(e1)));
+		ASSERT(d.getRoot() && j.getRoot() && *d.getRoot() == *j.getRoot());
+		ASSERT_EQ(d.toINI(), e1);
+		return e1;
+	};
+
+	// 1. A repeated key at one level becomes an ARRAY (the decoder side of the
+	// encoder's repeated-key array form), NOT a last-wins override.
+	dec("a = 1\na = 2\n", "{\"a\":[1,2]}");
+	dec("a = 1\na = 2\na = 3\n", "{\"a\":[1,2,3]}");
+	dec("[s]\na = 1\na = 2\n", "{\"s\":{\"a\":[1,2]}}");
+	dec("a = 1\na = x\n", "{\"a\":[1,\"x\"]}");
+	dec("a =\na = 1\n", "{\"a\":[\"\",1]}");
+	dec("a.b = 1\na.b = 2\n", "{\"a\":{\"b\":[1,2]}}");
+	// A repeated plain section MERGES instead.
+	dec("[s]\na = 1\n[s]\nb = 2\n", "{\"s\":{\"a\":1,\"b\":2}}");
+	// Conflicts are named errors, never silent writes.
+	decFail("a = 1\na = 2\na.b = 9\n", "cannot navigate through non-object");
+	decFail("[a]\nb = 1\n[a.b]\nc = 2\n", "cannot navigate through non-object");
+	decFail("[[x]]\nn = 1\n[x]\nm = 2\n", "cannot navigate through non-object");
+	decFail("[x]\nm = 2\n[[x]]\nn = 1\n", "array section conflicts with existing value");
+
+	// 2. Encoder shapes. Arrays of OBJECTS use [[name]] array-of-tables headers
+	// (one per element), not repeated [name] headers; primitives repeat key=value.
+	{
+		std::string e1 = rt("{\"items\":[{\"n\":1},{\"n\":2}]}");
+		ASSERT(e1.find("[[items]]") != std::string::npos);
+	}
+	rt("{\"items\":[{\"n\":1},{\"n\":2,\"m\":3}]}");
+	rt("{\"s\":{\"t\":[{\"c\":1},{\"c\":2}]}}");
+	rt("{\"items\":[{\"n\":{\"z\":1}}]}");
+	rt("{\"a\":[1,2,3]}");
+	rt("{\"a\":[1,\"x\",true,null]}");
+	rt("{\"items\":[]}");
+	// An array of arrays has no INI spelling: a named throw, never a mangled line.
+	{
+		asvJSON j;
+		ASSERT(j.parse(std::string("{\"a\":[[1,2],[3]]}")));
+		bool threw = false;
+		try { j.toINI(); } catch (const std::exception&) { threw = true; }
+		ASSERT(threw);
+	}
+	// ARRAY / scalar ROOT has no flat spelling and wraps under the key "value".
+	{
+		asvJSON j;
+		ASSERT(j.parse(std::string("[{\"n\":1},{\"n\":2}]")));
+		std::string e1 = j.toINI();
+		asvJSON d;
+		ASSERT(d.fromINI(std::string_view(e1)));
+		ASSERT_EQ(d.serialize(), std::string("{\"value\":[{\"n\":1},{\"n\":2}]}"));
+	}
+	{
+		asvJSON j;
+		ASSERT(j.parse(std::string("5")));
+		std::string e1 = j.toINI();
+		asvJSON d;
+		ASSERT(d.fromINI(std::string_view(e1)));
+		ASSERT_EQ(d.serialize(), std::string("{\"value\":5}"));
+	}
+
+	// 3. Comments: whole-line ';'/'#', and an INLINE ';'/'#' ends a BARE value.
+	// The text survives as comment metadata and re-emits with the ';' marker.
+	dec("; lead\na = 1\n# second\nb = 2\n", "{\"a\":1,\"b\":2}");
+	dec("   ; indented\na = 1\n", "{\"a\":1}");
+	dec("a = x#y\n", "{\"a\":\"x\"}");
+	{
+		asvJSON j;
+		ASSERT(j.fromINI(std::string_view("a = x#y\n")));
+		std::string e1 = j.toINI();
+		ASSERT(e1.find("a = x ;y") != std::string::npos);
+		asvJSON d;
+		ASSERT(d.fromINI(std::string_view(e1)));
+		ASSERT(*d.getRoot() == *j.getRoot());
+		ASSERT_EQ(d.toINI(), e1);
+	}
+	// A string holding a comment introducer or a delimiter is quoted+escaped, so
+	// the encoder's own output never truncates.
+	{
+		asvJSON j;
+		ASSERT(j.parse(std::string("{\"a\":\"x#y\",\"b\":\"b=c\",\"c\":\"http://x:y\"}")));
+		std::string e1 = j.toINI();
+		ASSERT(e1.find("\"x\\#y\"") != std::string::npos);
+		ASSERT(e1.find("\"b\\=c\"") != std::string::npos);
+		asvJSON d;
+		ASSERT(d.fromINI(std::string_view(e1)));
+		ASSERT(*d.getRoot() == *j.getRoot());
+	}
+	// A comment-looking line INSIDE a multi-line quoted value is data.
+	dec("a = \"l1\n; mid\nl2\"\n", "{\"a\":\"l1\\n; mid\\nl2\"}");
+
+	// 4. Bare typing: a full ISO-8601 literal is DATETIME (ms + tz offset), a
+	// date-only literal stays a STRING; TIMESTAMP rides bare epoch (re-reads INT).
+	{
+		asvJSON j;
+		ASSERT(j.fromINI(std::string_view("d = 2024-01-02T03:04:05.678+03:00\n")));
+		auto* v = j.get("d");
+		ASSERT(v != nullptr && v->type == asvJSONValue::DATETIME);
+		if (v && v->type == asvJSONValue::DATETIME) {
+			ASSERT_EQ(v->timestamp, int64_t(1704153845));
+			ASSERT_EQ(v->datetime_ms, 678);
+			ASSERT_EQ(v->tz_offset_min, 180);
+		}
+	}
+	dec("d = 2024-01-02\n", "{\"d\":\"2024-01-02\"}");
+	dec("a = 007\nb = 0xFF\nc = +5\n", "{\"a\":\"007\",\"b\":\"0xFF\",\"c\":5}");
+	{   // programmatic DATETIME: the only lossless special type in this format
+		asvJSON j;
+		ASSERT(j.parse(std::string("{\"x\":1}")));
+		auto* n = j.get("x");
+		n->type = asvJSONValue::DATETIME;
+		n->timestamp = 1704107045;
+		n->datetime_ms = 123;
+		n->tz_offset_min = 300;
+		std::string e1 = j.toINI();
+		asvJSON d;
+		ASSERT(d.fromINI(std::string_view(e1)));
+		auto* v = d.get("x");
+		ASSERT(v != nullptr && v->type == asvJSONValue::DATETIME);
+		if (v && v->type == asvJSONValue::DATETIME) {
+			ASSERT_EQ(v->timestamp, int64_t(1704107045));
+			ASSERT_EQ(v->datetime_ms, 123);
+			ASSERT_EQ(v->tz_offset_min, 300);
+		}
+		ASSERT_EQ(d.toINI(), e1);
+	}
+	{   // TIMESTAMP degrades to bare epoch seconds and comes back an INT
+		asvJSON j;
+		ASSERT(j.parse(std::string("{\"t\":1}")));
+		j.get("t")->type = asvJSONValue::TIMESTAMP;
+		j.get("t")->timestamp = 1700000000;
+		std::string e1 = j.toINI();
+		ASSERT(e1.find("t = 1700000000") != std::string::npos);
+		asvJSON d;
+		ASSERT(d.fromINI(std::string_view(e1)));
+		ASSERT(d.get("t") && d.get("t")->type == asvJSONValue::INT);
+	}
+
+	// 5. Keys: only [A-Za-z0-9_-] are bare; '.' and '\' take the backslash form,
+	// everything else the hex form. An empty key/section has no spelling and
+	// toINI() throws rather than emitting a line the decoder would skip.
+	rt("{\"a.b\":1}");
+	rt("{\"[k]\":1}");
+	rt("{\"k[0]\":1}");
+	{
+		asvJSON j;
+		ASSERT(j.parse(std::string("{\"a.b\":1}")));
+		ASSERT(j.toINI().find("a\\.b = 1") != std::string::npos);
+	}
+	{
+		asvJSON j;
+		ASSERT(j.parse(std::string("{\"[k]\":1}")));
+		ASSERT(j.toINI().find("\\x5Bk\\x5D = 1") != std::string::npos);
+	}
+	{
+		asvJSON j;
+		ASSERT(j.parse(std::string("{\"\":1}")));
+		bool threw = false;
+		try { j.toINI(); } catch (const std::exception&) { threw = true; }
+		ASSERT(threw);
+	}
+	{
+		asvJSON j;
+		ASSERT(j.parse(std::string("{\"\":{\"a\":1}}")));
+		bool threw = false;
+		try { j.toINI(); } catch (const std::exception&) { threw = true; }
+		ASSERT(threw);
+	}
+	decFail("[]\na = 1\n", "empty");
+}
+
 TEST(testDotenvRoundTrip) {
   {
     asvJSON j;
@@ -43613,6 +43802,7 @@ RUN(testCppReviewFixes);
 	RUN(testINIDepthAndKeyGuards);
 	RUN(testINISpecialValues);
 	RUN(testINIRepeatedArrayComments);
+	RUN(testIniFeatureMatrix);
 
 	std::cout << "\n--- Dotenv Serialization Tests ---\n";
 	RUN(testFromDotenv);
