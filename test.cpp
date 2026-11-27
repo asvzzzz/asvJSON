@@ -1,6 +1,7 @@
 #include "asvJSON++.hpp"
 using namespace asvJSONInternal;
 #include <iostream>
+#include <cstdio>
 #include <cassert>
 #include <cstring>
 #include <ctime>
@@ -13,17 +14,53 @@ using namespace asvJSONInternal;
 #include <cmath>
 #include <chrono>
 #include <crtdbg.h>
+#ifdef _MSC_VER
+#include <excpt.h>   // GetExceptionCode / EXCEPTION_* for the SEH runner guard
+#endif
 
 int passed = 0;
 int failed = 0;
 
+// A hard Win32 fault inside a test (access violation 0xC0000005, stack overflow
+// 0xC00000FD, integer divide 0xC0000094, fail-fast 0xC0000409) must never pop a
+// JIT-debugger / WER window for the operator: catch it at the runner boundary,
+// report it as a failed test and keep the suite running. C++ exceptions
+// (0xE06D7363) are passed through so the catch below still prints e.what().
+// MSVC-only (__try/__except); other toolchains keep the plain C++ EH path.
+#ifdef _MSC_VER
+static unsigned long g_sehFault = 0;
+static void sehCall(void (*fn)()) {
+	__try {
+		fn();
+	} __except (GetExceptionCode() == 0xE06D7363u ? EXCEPTION_CONTINUE_SEARCH
+	                                              : EXCEPTION_EXECUTE_HANDLER) {
+		g_sehFault = (unsigned long)GetExceptionCode();
+	}
+}
+#define SEH_PRE (g_sehFault = 0)
+#define SEH_CALL(fn) sehCall(fn)
+#define SEH_POST() (g_sehFault)
+#else
+static void sehCall(void (*fn)()) { fn(); }
+#define SEH_PRE ((void)0)
+#define SEH_CALL(fn) sehCall(fn)
+#define SEH_POST() (0ul)
+#endif
+
 #define TEST(name) void name()
 #define RUN(name) do { \
 	std::cout << "Testing " << #name << "... " << std::flush; \
+	SEH_PRE; \
 	try { \
-		name(); \
-		std::cout << "PASSED" << std::endl; \
-		passed++; \
+		SEH_CALL(name); \
+		unsigned long f = SEH_POST(); \
+		if (f) { \
+			std::cout << "FAILED: Win32 fault 0x" << std::hex << f << std::dec << std::endl; \
+			failed++; \
+		} else { \
+			std::cout << "PASSED" << std::endl; \
+			passed++; \
+		} \
 	} catch (const std::exception& e) { \
 		std::cout << "FAILED: " << e.what() << std::endl; \
 		failed++; \
@@ -28286,6 +28323,243 @@ TEST(testIniFeatureMatrix) {
 	decFail("[]\na = 1\n", "empty");
 }
 
+// Raw-text contract fuzz (the sw109 axis, small deterministic scale): random
+// grammar-flavoured documents plus byte mutations of accepted ones run through
+// all 19 text entry points. It pins the library-wide contract, not a format
+// detail: nothing escapes the bool + lastError API, a failed parse leaves no
+// root and stays clean, and every accepted document reaches a byte fixed point
+// through its own format.
+TEST(testRawTextFuzzContract) {
+	std::mt19937 rng(20261127u);
+
+	auto escapes = [](const std::string& s) {
+		std::string h;
+		for (unsigned char c : s) { char b[4]; std::snprintf(b, sizeof b, "%02X", c); h += b; }
+		return h;
+	};
+
+	struct Ent { const char* name; int id; };
+	static const Ent ents[] = {
+		{"parse", 0}, {"fromJSON5", 1}, {"fromYAML", 2}, {"fromTOML", 3}, {"fromINI", 4},
+		{"fromCSV", 5}, {"fromGOON", 6}, {"fromTOON", 7}, {"fromTRON", 8}, {"fromADE", 9},
+		{"fromSexpr", 10}, {"fromRON", 11}, {"fromPlist", 12}, {"fromXML", 13}, {"fromSVG", 14},
+		{"fromDotenv", 15}, {"fromJavaProp", 16}, {"fromProtobufText", 17}, {"fromJSONLines", 18}
+	};
+
+	auto decode = [](int id, asvJSON& j, std::string_view s) -> bool {
+		switch (id) {
+		case 0: return j.parse(s);
+		case 1: return j.fromJSON5(s);
+		case 2: return j.fromYAML(s);
+		case 3: return j.fromTOML(s);
+		case 4: return j.fromINI(s);
+		case 5: return j.fromCSV(s);
+		case 6: return j.fromGOON(s);
+		case 7: return j.fromTOON(s);
+		case 8: return j.fromTRON(s);
+		case 9: return j.fromADE(s);
+		case 10: return j.fromSexpr(s);
+		case 11: return j.fromRON(s);
+		case 12: return j.fromPlist(s);
+		case 13: return j.fromXML(s);
+		case 14: return j.fromSVG(s);
+		case 15: return j.fromDotenv(s);
+		case 16: return j.fromJavaProp(s);
+		case 17: return j.fromProtobufText(std::string(s));
+		default: return j.fromJSONLines(s);
+		}
+	};
+	auto encode = [](int id, const asvJSON& w) -> std::string {
+		switch (id) {
+		case 0: return w.serialize();
+		case 1: return w.toJSON5();
+		case 2: return w.toYAML(false);
+		case 3: return w.toTOML();
+		case 4: return w.toINI();
+		case 5: return w.toCSV();
+		case 6: return w.toGOON();
+		case 7: return w.toTOON();
+		case 8: return w.toTRON();
+		case 9: return w.toADE();
+		case 10: return w.toSexpr();
+		case 11: return w.toRON();
+		case 12: return w.toPlist();
+		case 13: return w.toXML();
+		case 14: return w.toSVG();
+		case 15: return w.toDotenv();
+		case 16: return w.toJavaProp();
+		case 17: return w.toProtobufText();
+		default: return w.toJSONLines();
+		}
+	};
+	auto tokens = [](int id) -> std::vector<std::string> {
+		switch (id) {
+		case 0: case 1: case 11: case 18:
+			return { "{", "}", "[", "]", ",", ":", "\"a\"", "1", "-0.5e3", "true", "null", "//c",
+					 "/*c*/", "\"\\u0041\"", "0x1f", ".5", "1.", "+5", "\"", "}", "NaN", "Infinity",
+					 "\"k\":1", "[1,", "\"a\\", "$" };
+		case 2:
+			return { "a: 1", "- 1", "  b: 2", "? k", ": v", "&x 1", "*x", "!!str 5", "!!set", "|",
+					 ">", "|+", ">-", "# c", "---", "...", "%TAG !x! tag:y", "[1, 2]", "{a: 1}",
+					 "'q'", "\"d\"", "\t", ":", "a:b" };
+		case 3:
+			return { "a = 1", "[t]", "[[t]]", "b.c = 2", "d = {x=1}", "[[a.b]]", "s = \"v\"",
+					 "m = 'lit'", "t = 2024-01-02T03:04:05Z", "# c", "a = [1,2,]", "a = \"open",
+					 "k =", "[]", "a = 0x10", "a = inf", "a = nan", "\"q\" = 1", "'''multi'''" };
+		case 4: case 15: case 16:
+			return { "a = 1", "[s]", "[[s]]", "[a.b]", "b = \"q\\nx\"", "c ; note", "d # note", "; c",
+					 "# c", "e = 007", "f = +5", "g = 2024-01-02T03:04:05Z", "h =", "i = \"open",
+					 "j\\=k = 1", "a.b = 2", "x = one\\", "  spaced", "[]", "= 5", "5" };
+		case 5:
+			return { "a,b", "1,2", "\"x,y\"", "\"open", "", "a.b.c", "3,", ",4", "a\nb", "1,2,3",
+					 "x,\"y\nz\",w", "=\"inj\"", "value", "2024-01-02T03:04:05Z" };
+		case 6: case 7:
+			return { "k: 1", "k[2]: 1,2", "k[2]{a,b}:", "  1,2", "t[1]{a}:", "  x*3", "  ^", "- 1",
+					 "- a: 1", "$: $0=\"v\"", "a: T", "a: _", "a: ~", "# c", "\"#k\": 1", "[]", "{}",
+					 "k:", "  b: 2" };
+		case 8:
+			return { "class C: x,y", "C(1,2)", "C(a=1)", "class D(C): z", "# c", "[1,2]", "k:v",
+					 "\"str\"", "T", "F", "_", "__BASE64__aGkA", "a", "{", "}", "(" };
+		case 9:
+			return { "# ADE v1.0", "a.b.c = 1", "k: v", "// c", "/* c */", "!base64 aGkA",
+					 "!regex \"a|b\"", "a: |", "  line1", "b: >-", "&n 1", "*n",
+					 "// --- End of Document ---", "strict", "a: 1" };
+		case 10:
+			return { "(a 1)", "nil", "#t", "#f", "\"s\"", "1.0", "(", ")", "; c", "\x01", "\x02",
+					 "(() {})", "(k v)", "\"open", "\\" };
+		case 12: case 13: case 14:
+			return { "<plist>", "<dict>", "<key>a</key>", "<string>s</string>", "<integer>1</integer>",
+					 "<real>nan</real>", "<data>aGkA</data>", "<date>2024-01-02T03:04:05Z</date>",
+					 "<true/>", "<array>", "</array>", "<![CDATA[x]]>", "<!-- c -->", "<e a=\"1\"/>",
+					 "<e>x</e>", "<svg>", "<rect x=\"1\"/>", "</dict>", "</plist>", "<", ">", "</bad" };
+		case 17:
+			return { "a: 1", "b: \"s\"", "c { d: 2 }", "e: [1,2]", "# c", "f: true", "g: 0x10",
+					 "[ext]: 1", "a.b: 1", "{", "}", "\"open", "name { x: 1 }", "123" };
+		default: return { "a" };
+		}
+	};
+
+	int accepted = 0, rejected = 0, fixedPoints = 0;
+	for (const Ent& en : ents) {
+		auto tk = tokens(en.id);
+		std::vector<std::string> pool;
+		for (int it = 0; it < 400; ++it) {
+			std::string doc;
+			int lines = 1 + (int)(rng() % 6);
+			for (int L = 0; L < lines; ++L) {
+				doc += std::string((int)(rng() % 3) * 2, ' ');
+				doc += tk[rng() % tk.size()];
+				if (rng() % 8 == 0) doc += tk[rng() % tk.size()];
+				doc += (rng() % 4) ? "\n" : "\r\n";
+			}
+			if (rng() % 6 == 0) doc += tk[rng() % tk.size()];
+
+			asvJSON j;
+			j.allowNaNInfinity = (rng() % 4 == 0);
+			bool ok = false;
+			try { ok = decode(en.id, j, std::string_view(doc)); }
+			catch (const std::exception& ex) {
+				std::printf("fuzz escape %s [%s] doc=%s\n", en.name, ex.what(), escapes(doc).c_str());
+				ASSERT(false);   // nothing may escape the bool + lastError contract
+				continue;
+			}
+			if (!ok) {
+				++rejected;
+				if (j.getRoot() != nullptr) {
+					std::printf("fuzz stale root %s doc=%s\n", en.name, escapes(doc).c_str());
+					ASSERT(false);
+				}
+				if (j.isChanged()) {
+					std::printf("fuzz stale dirty %s doc=%s\n", en.name, escapes(doc).c_str());
+					ASSERT(false);
+				}
+				if (j.getLastError().empty()) {
+					std::printf("fuzz empty error %s doc=%s\n", en.name, escapes(doc).c_str());
+					ASSERT(false);
+				}
+				continue;
+			}
+			++accepted;
+			if (!j.getRoot()) { ASSERT(false); continue; }
+			if (pool.size() < 60) pool.push_back(doc);
+
+			std::string e1;
+			bool refused = false;
+			try { e1 = encode(en.id, j); }
+			catch (const asvJSONError&) { refused = true; }
+			catch (const std::exception& ex) {
+				std::printf("fuzz encoder escaped %s: %s\n", en.name, ex.what());
+				ASSERT(false);
+				continue;
+			}
+			if (refused || e1.empty()) continue;
+
+			asvJSON d;
+			d.allowNaNInfinity = j.allowNaNInfinity;
+			bool re = false;
+			try { re = decode(en.id, d, std::string_view(e1)); } catch (...) { re = false; }
+			if (!re || !d.getRoot()) {
+				std::printf("fuzz own output rejected %s enc=%s\n", en.name, escapes(e1).c_str());
+				ASSERT(false);
+				continue;
+			}
+			std::string e2;
+			try { e2 = encode(en.id, d); }
+			catch (...) {
+				std::printf("fuzz re-encode threw %s\n", en.name);
+				ASSERT(false);
+				continue;
+			}
+			if (e2 != e1) {
+				std::printf("fuzz not a fixed point %s e1=%s e2=%s\n", en.name, escapes(e1).c_str(), escapes(e2).c_str());
+				ASSERT(false);
+				continue;
+			}
+			++fixedPoints;
+		}
+
+		// byte mutations of documents this format accepted: contract only
+		static const unsigned char hard[] = { 0x00, 0x01, 0x07, 0x0a, 0x0d, 0x1b, 0x7f, 0xc3, 0x28,
+			0x29, 0xc0, 0x80, 0xed, 0xa0, 0xbf, 0xf4, 0x90, 0xef, 0xbf, 0xbd, 0xff, '"', '\'', '\\',
+			'[', ']', '{', '}', '<', '>', '&', ':', '#', ' ' };
+		if (pool.empty()) continue;
+		for (int it = 0; it < 600; ++it) {
+			std::string doc = pool[rng() % pool.size()];
+			int muts = 1 + (int)(rng() % 3);
+			for (int m = 0; m < muts; ++m) {
+				if (doc.empty()) break;   // an erase may empty it: % 0 is a probe-side SIGFPE
+				size_t pos = rng() % doc.size();
+				unsigned char b = (rng() % 3 == 0) ? (unsigned char)(rng() % 256)
+					: hard[rng() % sizeof(hard)];
+				size_t kind = rng() % 3;
+				if (kind == 0) doc[pos] = (char)b;
+				else if (kind == 1) doc.insert(doc.begin() + pos, (char)b);
+				else doc.erase(doc.begin() + pos);
+			}
+			if (doc.empty()) continue;
+			asvJSON j;
+			j.allowNaNInfinity = (rng() % 4 == 0);
+			bool ok = false;
+			try { ok = decode(en.id, j, std::string_view(doc)); }
+			catch (const std::exception& ex) {
+				std::printf("fuzz mutation escape %s: %s doc=%s\n", en.name, ex.what(), escapes(doc).c_str());
+				ASSERT(false);
+				continue;
+			}
+			if (!ok) {
+				++rejected;
+				if (j.getRoot() != nullptr || j.isChanged() || j.getLastError().empty()) {
+					std::printf("fuzz mutation stale state %s doc=%s\n", en.name, escapes(doc).c_str());
+					ASSERT(false);
+				}
+			} else ++accepted;
+		}
+	}
+	std::printf("  raw-text fuzz: accepted=%d rejected=%d fixedPoints=%d\n", accepted, rejected, fixedPoints);
+	ASSERT(accepted > 1000);
+	ASSERT(fixedPoints > 500);
+}
+
 TEST(testDotenvRoundTrip) {
   {
     asvJSON j;
@@ -43803,6 +44077,7 @@ RUN(testCppReviewFixes);
 	RUN(testINISpecialValues);
 	RUN(testINIRepeatedArrayComments);
 	RUN(testIniFeatureMatrix);
+	RUN(testRawTextFuzzContract);
 
 	std::cout << "\n--- Dotenv Serialization Tests ---\n";
 	RUN(testFromDotenv);
