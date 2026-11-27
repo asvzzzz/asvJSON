@@ -3,16 +3,41 @@
 //
 // Compact JSON-like format using 2-space indentation instead of braces:
 //   key: value            -- object member (value may be a bare token or JSON)
-//   - item                -- array element
-//   key:                  -- nested object / array (children indented)
+//   key:                  -- nested OBJECT (Sec. 5.2: a key-value line with nothing
+//                            after its colon opens an object, never an array; an
+//                            empty ARRAY is the inline spelling key: [])
 //   key[N]: v1,v2         -- inline primitive array with length header (Sec. 9.1)
-//   key[N]: / - items     -- list-form array with length header (Sec. 9.4)
+//   key[N]: + "- " items  -- list-form array with length header (Sec. 9.4). At the
+//                            item depth ONLY list-item lines live; an object item
+//                            carries its first field on the hyphen line (Sec. 10,
+//                            "- key: value") and the bare "-" is an empty object.
+//                            A leading '-' at object scope is an ordinary key.
 //   key[N]{"f1","f2"}:    -- tabular array; subsequent indented lines are rows (DECODE-ONLY:
 //                           the encoder never emits this shape; uniform-object arrays render as
 //                           list-form instead, so tabular is a one-way parse path)
+// Line model (Sec. 5.1, Sec. 12): a lexical pre-pass drops whole-line '#' comment
+// lines (a comment never opens, closes or shifts a scope, and its text is never
+// interpreted) and trims trailing U+0020 from every line, so "- " arrives as the
+// bare empty-object marker. A tab is not indentation. Sec. 7.2/7.3: a key, value
+// or root scalar starting with '#' is quoted by the encoder and stays a string on
+// re-read, so conforming output has no line whose first non-space character is '#'.
+// Strict mode (Sec. 14.1-Sec. 14.3): count and width mismatches, duplicate
+// sibling keys, duplicate field names in one field list, header grammar defects
+// and indentation violations are named errors ("TOON: ...") and leave no root.
 // Strings are quoted only when required; full round-trip via toTOON()/fromTOON().
 // Nesting past the core MAX_NESTING_DEPTH (48) is a hard error from toTOON()
 // ("TOON: maximum nesting depth exceeded"), never a silent truncation.
+//
+// Known gaps vs the specification (deliberate narrowings, not oversights):
+// - Sec. 9.3 and Sec. 9.5 make tabular / keyed-tabular emission a MUST for
+//   uniform object arrays and uniform objects of uniform objects; this encoder
+//   always keeps list form, so both tabular forms are parse-only. The keyed
+//   header spelling `key[N:]{...}` and nested field groups `f{...}` inside a
+//   field list are consequently rejected by the decoder as header syntax errors.
+// - Delimiter overrides in the bracket segment (`[N|]`, `[N<HTAB>]`) are not
+//   parsed: the comma is the only active delimiter (Sec. 11).
+// - There is no repeat or previous-value shorthand in this format: `x*3` and
+//   `^` inside a row are ordinary string cells (unlike GOON, which has both).
 
 #include "../core.hpp"
 
@@ -103,6 +128,9 @@ inline bool toonValNeedsQuotes(std::string_view s, bool forKey) {
   if (toonLooksNumeric(s)) return true;           // number-shaped, incl. leading-zero text like "007"
   if (toonIsJsonValue(s)) return true;             // true / false / null / "{...}" / "[...]"
   if (s.front() == '-') return true;               // leading '-' could be misread as a list item / root array
+  // Spec Sec. 7.2: a value starting with '#' must be quoted -- at line start a
+  // bare '#...' is a comment (Sec. 5.1), so the decoder would drop the line.
+  if (s.front() == '#') return true;
   for (char c : s) if (c == ',' || c == '\n' || c == '\r' || c == ':') return true;
   // Control characters (tab included) and DEL must be quoted; a bare tab was
   // written raw and then read as indentation/whitespace on decode.
@@ -282,10 +310,31 @@ inline void toonNestedArrayItem(const asvJSONValue* v, std::string& out, int ind
     auto* e = v->get(i);
     if (!e) continue;
     if (e->type == asvJSONValue::OBJECT) {
-      out += cpad + "-\n";
+      // Sec. 10: a non-empty object item carries its FIRST field on the hyphen
+      // line ("- key: value"), remaining fields one level right of the hyphen.
+      // Pick the first member with a renderable child (a raw-API null child
+      // pointer has no spelling and is skipped, as it was before); an item
+      // with no members keeps the bare "-" spelling.
+      const std::string* fk = nullptr;
+      const asvJSONValue* fv = nullptr;
       if (e->obj)
         for (const auto& [k, sub] : *(e->obj))
+          if (sub) { fk = &k; fv = sub.get(); break; }
+      std::string carried;
+      const size_t fpad = static_cast<size_t>(indent + 2) * 2;
+      if (fk) {
+        valToToon(fv, carried, indent + 2, *fk, depth + 1);
+        // Every valToToon branch writes a full padded line; anything else
+        // cannot be carried safely, so fall back to the bare spelling.
+        if (carried.size() <= fpad) { fk = nullptr; carried.clear(); }
+      }
+      if (fk) out += cpad + "- " + carried.substr(fpad);
+      else out += cpad + "-\n";
+      if (e->obj)
+        for (const auto& [k, sub] : *(e->obj)) {
+          if (fk && &k == fk) continue;
           valToToon(sub.get(), out, indent + 2, k, depth + 1);
+        }
     } else if (e->type == asvJSONValue::ARRAY) {
       toonNestedArrayItem(e, out, indent + 1, depth + 1);
     } else {
@@ -369,10 +418,26 @@ inline void valToToon(const asvJSONValue* v, std::string& out, int indent, const
       auto* child = v->get(i);
       if (!child) continue;
       if (child->type == asvJSONValue::OBJECT) {
-        out += cpad + "-\n";
+        // Same Sec. 10 first-field-on-hyphen-line carry as in
+        // toonNestedArrayItem above.
+        const std::string* fk = nullptr;
+        const asvJSONValue* fv = nullptr;
         if (child->obj)
           for (const auto& [k, sub] : *(child->obj))
+            if (sub) { fk = &k; fv = sub.get(); break; }
+        std::string carried;
+        const size_t fpad = static_cast<size_t>(indent + 2) * 2;
+        if (fk) {
+          valToToon(fv, carried, indent + 2, *fk, depth + 1);
+          if (carried.size() <= fpad) { fk = nullptr; carried.clear(); }
+        }
+        if (fk) out += cpad + "- " + carried.substr(fpad);
+        else out += cpad + "-\n";
+        if (child->obj)
+          for (const auto& [k, sub] : *(child->obj)) {
+            if (fk && &k == fk) continue;
             valToToon(sub.get(), out, indent + 2, k, depth + 1);
+          }
       } else if (child->type == asvJSONValue::ARRAY) {
         toonNestedArrayItem(child, out, indent + 1, depth + 1);
       } else {
@@ -409,6 +474,51 @@ inline bool toonJsonStringIsComplete(std::string_view s) {
   return false;                                 // unterminated
 }
 
+// Spec Sec. 7.1: unescaped-char = %x00-09 / %x0B-21 / ... -- a raw control
+// byte (HTAB included) is NOT legal inside a quoted token, so one that reaches
+// this decoder verbatim would make the INTERMEDIATE JSON invalid ("Control
+// character in string") and the whole document fail. Escape it to \u00XX here,
+// where the token is known to be a complete quoted string. A control byte
+// directly after a backslash is an invalid ESCAPE per Sec. 7.1 and is left
+// alone on purpose, so the core parser reports it instead of silently
+// repairing malformed input.
+inline std::string toonEscapeQuotedControls(std::string_view s) {
+  static const char* hex = "0123456789abcdef";
+  std::string r;
+  r.reserve(s.size());
+  bool esc = false;
+  for (char ch : s) {
+    unsigned char c = static_cast<unsigned char>(ch);
+    if (esc) { r += ch; esc = false; continue; }
+    if (c == '\\') { r += ch; esc = true; continue; }
+    if (c < 0x20) {
+      r += "\\u00";
+      r += hex[(c >> 4) & 0xF];
+      r += hex[c & 0xF];
+      continue;
+    }
+    r += ch;
+  }
+  return r;
+}
+
+// Sanitizes a complete quoted token (toonJsonStringIsComplete already
+// verified): the CONTENT between the quotes is escaped, everything from the
+// closing quote on (blanks only) is kept verbatim -- a raw tab there is legal
+// JSON whitespace and must not turn into \u0009 outside the string.
+inline std::string toonEscapeQuotedToken(std::string_view s) {
+  bool esc = false;
+  for (size_t i = 1; i < s.size(); i++) {
+    char c = s[i];
+    if (esc) { esc = false; continue; }
+    if (c == '\\') { esc = true; continue; }
+    if (c == '"') {
+      return '"' + toonEscapeQuotedControls(s.substr(1, i - 1)) + std::string(s.substr(i));
+    }
+  }
+  return std::string(s);   // unreachable when the completeness check ran first
+}
+
 // Wraps a bare TOON string value in JSON quotes if not already a valid JSON value.
 //
 // toonIsJsonValue() only inspects the first character for '"', '{' and '[' (it has
@@ -439,7 +549,7 @@ inline std::string toonJsonQuoteBare(std::string_view s, int line = -1) {
   if (toonIsJsonValue(s)) {
     const char f = s.front();
     if (f == '"') {
-      if (toonJsonStringIsComplete(s)) return std::string(s);
+      if (toonJsonStringIsComplete(s)) return toonEscapeQuotedToken(s);
       // Distinguish the two spec failures: no closing quote at all vs. junk
       // after the closing quote ("abc"x). Both are Sec. 14.2 errors.
       bool sawClose = false;
@@ -599,7 +709,9 @@ inline bool toonQuoteLeftOpen(std::string_view s) {
 // text BETWEEN quotes. A quoted token's inner text is already JSON-escaped
 // (the encoder wrote it verbatim via appendJsonEscaped), so it is passed
 // through unchanged -- re-escaping would double-escape \n, \" etc. into
-// literal backslashes. Bare tokens are JSON-escaped here.
+// literal backslashes. The one exception is a RAW control byte (Sec. 7.1
+// forbids it; the encoder never emits one): it is escaped to \u00XX so the
+// intermediate JSON stays valid. Bare tokens are JSON-escaped here.
 inline std::string toonDecodeKey(std::string_view key) {
   // A token counts as a quoted key only when its quotes enclose a complete JSON
   // string. A token whose final quote is escaped (e.g. the four characters of
@@ -608,7 +720,7 @@ inline std::string toonDecodeKey(std::string_view key) {
   // escape-aware completeness check catches it and the whole token falls back to
   // the bare-escape path so the value survives as an ordinary (quoted) key.
   if (key.size() >= 2 && key.front() == '"' && key.back() == '"' && toonJsonStringIsComplete(key))
-    return std::string(key.substr(1, key.size() - 2));
+    return toonEscapeQuotedControls(key.substr(1, key.size() - 2));
   return toonJsonEscape(key);
 }
 
@@ -616,6 +728,21 @@ inline std::string toonDecodeKey(std::string_view key) {
 inline std::string toonToJson(std::string_view input) {
   auto lines = splitLines(input);
   if (lines.empty()) return "{}";
+
+  // Spec Sec. 12 preprocessing, applied IN PLACE so every later line index
+  // stays valid: strip trailing U+0020 spaces from each line, then blank out
+  // full-line comments (Sec. 5.1: a '#' after zero or more SPACES only -- a
+  // tab in the indentation makes the line content, not a comment). Blanking
+  // (never erasing) turns the line into an ordinary blank line for the
+  // empty-line scans below, so a comment-only document decodes as {} and a
+  // comment between rows/items is skipped. Inline '#' after a value is data
+  // and is untouched (the '#' is not the line's first non-space byte).
+  for (auto& ln : lines) {
+    while (!ln.empty() && ln.back() == ' ') ln.pop_back();
+    size_t p = 0;
+    while (p < ln.size() && ln[p] == ' ') p++;
+    if (p < ln.size() && ln[p] == '#') ln.clear();
+  }
 
   size_t firstNonEmpty = 0;
   // Whitespace-only lines are "empty" for this scan: a bare scalar followed by a
@@ -703,6 +830,47 @@ inline std::string toonToJson(std::string_view input) {
     if (stack.empty()) break;
     FormatFrame* curFrame = &stack.back();   // pointer, not reference: safe to reassign after push_back.
 
+    // Spec Sec. 14.3: a child sits exactly two columns right of its opener
+    // (root OBJECT members sit at the root indent, root ARRAY items one level
+    // below the header). A line deeper than that has no legal position --
+    // "a: 1\n  b: 2" (over-indent under a scalar) and "a:\n    b: 1" (a depth
+    // jump) are structure errors in strict mode, not leniency. Lines the
+    // header block consumes as tabular rows never reach this check, and
+    // blank/comment lines were skipped above.
+    {
+      int expect = (curFrame->isRoot && curFrame->type == 'O') ? curFrame->align
+                                                               : curFrame->align + 2;
+      if (indent > expect)
+        throw asvJSONError("TOON: unexpected indentation at line " + std::to_string(li + 1));
+    }
+
+    // Spec Sec. 9.4: at the item depth of a list-form array ONLY list-item
+    // lines live -- "a list scope ends ... at the first line at item depth
+    // that is not a list-item line", and that line "belongs to no scope and
+    // Sec. 8 governs its disposition": standing deeper than the parent
+    // scope's content depth, it is an over-indented line (Sec. 14.2). Such a
+    // line used to ride on INTO the array frame: "items[2]:\n  - a\n  - b\n
+    // x: 1" fed a stray field into the array body and the CORE parser
+    // diagnosed the mangled document ("Expected ',' or ']'"), and
+    // "items[2]:\n  x: 1\n  y: 2" was counted as zero items and failed only
+    // on the declared-length check. A keyless header line is exempted only
+    // while the ROOT array frame is still empty (the document's own "[N]:"
+    // / "[N]{fields}:" header); a second keyless header after the root form
+    // was filled is trailing content (Sec. 14.2) and reports here.
+    if (curFrame->type == 'A' &&
+        !(content == "-" || (content.size() >= 2 && content[0] == '-' && content[1] == ' ')) &&
+        !(curFrame->isRoot && curFrame->first && !content.empty() && content[0] == '['))
+      throw asvJSONError("TOON: unexpected indentation at line " + std::to_string(li + 1));
+
+    // Dispatch label for a carried hyphen-line field (Sec. 10, "- key: value"):
+    // the list-item branch below pushes the object item frame, rewrites
+    // `content`/`indent` to the virtual child position (hyphen + 2) and jumps
+    // here, so the line is classified exactly like an ordinary field line of
+    // that frame. Placed AFTER the preamble (decl check / closeFrames /
+    // indentation) on purpose: the carried line is canonical by construction
+    // and must not re-run closeFrames against a frame it just opened.
+  classify:
+
     // array header: [optional key][N][{fields}]:  (spec Sec. 9.1-Sec. 9.4, Sec. 10)
     // The header's first unquoted ':' must occur after the [N]{fields} segment,
     // and an unquoted '[' must appear before any such ':'. This generalizes the
@@ -711,8 +879,11 @@ inline std::string toonToJson(std::string_view input) {
       size_t firstColon = toonFindFirstUnquoted(content, ':');
       size_t lb = toonFindFirstUnquoted(content, '[');
       // Skip list items ("- [...]") here -- they hold their own "- [M]:" nested
-      // header handling in the list-item branch below.
-      bool isListItem = !content.empty() && content[0] == '-';
+      // header handling in the list-item branch below. Only an ARRAY frame has
+      // list items (Sec. 5.2): at object scope a leading '-' is an ordinary key
+      // ("k:\n  - [2]: 1,2" must reach this branch and reject the whitespace
+      // before '[', not vanish into the list-item path).
+      bool isListItem = !content.empty() && content[0] == '-' && curFrame->type == 'A';
       // Spec Sec. 5.2 class 4: a line with an unquoted ':' whose first unquoted
       // '[' precedes it IS an array-header line and MUST match the Sec. 6
       // grammar -- anything else is a header syntax error (Sec. 14.2). The old
@@ -731,6 +902,16 @@ inline std::string toonToJson(std::string_view input) {
         // error (Sec. 6): "foo [2]: x" must not decode as the key "foo".
         if (!keyRaw.empty() && (keyRaw.back() == ' ' || keyRaw.back() == '\t'))
           headerErr("whitespace before '[' in array header");
+        // Sec. 14.2: a keyless header is legal only as the document's own root
+        // header -- "a keyless header without a field list in object-field
+        // position (e.g. `[2]: x,y` under an object field, or as a non-first
+        // depth-0 line)" MUST error. The old fall-through wrote the mangled
+        // token into the object body and let the CORE parser diagnose it
+        // ("Expected string"); a root array frame that is still empty is the
+        // one position where the header line fills the frame (isRootHeader).
+        if (keyRaw.empty() &&
+            !(stack.back().isRoot && stack.back().type == 'A' && stack.back().first))
+          headerErr("keyless array header outside root position");
         // The ']' scan is quote-aware like the field-list scan below: a quoted
         // ']' inside the bracket segment does not close it.
         size_t rboff = toonFindFirstUnquoted(content.substr(lb + 1), ']');
@@ -793,7 +974,14 @@ inline std::string toonToJson(std::string_view input) {
               // An empty field list ("{}") or empty entry ("{a,}") is a header
               // syntax error (Sec. 6/14.2).
               if (fe == fs) headerErr("empty field list entry");
-              fields.push_back(f.substr(fs, fe - fs));
+              // A repeated field name is a header syntax error too (Sec. 14.2).
+              // Compare the DECODED names so the bare `a` and the quoted `"a"`
+              // count as the same field.
+              std::string fname = f.substr(fs, fe - fs);
+              std::string fdec = toonDecodeKey(fname);
+              for (const auto& pf : fields)
+                if (toonDecodeKey(pf) == fdec) headerErr("duplicate field name in header");
+              fields.push_back(std::move(fname));
             }
             afterB = closeBr + 1;
             // A fields-bearing header carries no inline content (Sec. 14.2:
@@ -813,10 +1001,25 @@ inline std::string toonToJson(std::string_view input) {
             for (size_t p = afterColon; p < content.size(); p++)
               if (content[p] != ' ' && content[p] != '\t') { hasInline = true; break; }
 
+            // Sec. 14.2: a fields-bearing header carries no inline cells --
+            // "items[2]{a,b}: 1,2" is an error, not a header whose inline
+            // content is silently ignored (rows must follow on their own lines).
+            if (hasFields && hasInline)
+              headerErr("inline content on a fields-bearing header");
+
             if (!isRootHeader) {
               addComma(stack, out);
               if (!stack.empty()) stack.back().first = false;
-              if (!keyRaw.empty()) out += '"' + toonDecodeKey(keyRaw) + "\":";
+              if (!keyRaw.empty()) {
+                // Sec. 14.2: a key may appear only once per object. The header
+                // writes into the PARENT frame (the 'A' frame is pushed below),
+                // so its keys share the kv branch's duplicate-key guard.
+                std::string kd = toonDecodeKey(keyRaw);
+                for (const auto& pk : stack.back().keys)
+                  if (pk == kd) headerErr("duplicate key");
+                stack.back().keys.push_back(kd);
+                out += '"' + kd + "\":";
+              }
               out += '[';
               if (stack.size() >= asvJSONValue::MAX_NESTING_DEPTH)
                 throw asvJSONError("TOON: nesting too deep");
@@ -886,30 +1089,56 @@ inline std::string toonToJson(std::string_view input) {
 
     // list item: - value
     //
-    // Note on a trailing space after the hyphen: content comes from
-    // stripIndent, which LTRIMS ONLY -- the trailing whitespace of the source
-    // line survives, so "- " stays two characters long and matches the
-    // size-2 / content[1] == ' ' guard below, taking the list-item branch with
-    // val = content.substr(2) == "". toonJsonQuoteBare("") then emits '""', so
-    // a bare "- " decodes to ["", ...] -- ONE EMPTY-STRING element, not the
-    // object item that the bare "-" below opens.
-    //
-    // The element is whatever follows the hyphen-space, not the empty string by
-    // accident: "-  " (two trailing spaces) is [" "], one space. And "-<TAB>" is
-    // neither, because content[1] is a tab: it misses this guard, misses the
-    // bare-dash comparison, and falls through to the root-scalar branch as the
-    // string "-<TAB>".
+    // Trailing spaces were already stripped by the Sec. 12 preprocessing pass,
+    // so the bare marker forms "- " and "-  " both arrive here as the single
+    // character "-" and take the bare-dash branch below (one empty-object item
+    // each). "-<TAB>" keeps its tab (only U+0020 is stripped): it misses the
+    // size-2 guard, misses the bare-dash comparison, and -- at the document
+    // root, where it is the only line -- falls through to the root-scalar
+    // branch as the string "-<TAB>" (a hyphen is a list item only when followed
+    // by SPACES, Sec. 5.2). Nested, it is not a line this format can place and
+    // reports "unrecognized line".
     //
     // The encoder never writes any of these: an object item is "-" with no
-    // trailing space, and an empty string is '- ""' (quoted). So this is only
-    // reachable from hand-written input, and the behavior is left as-is rather
-    // than rejected or re-spelled. An earlier comment here claimed content is
-    // trimmed before this test; it is not, and the claim was wrong.
-    if (content.size() >= 2 && content[0] == '-' && content[1] == ' ') {
+    // trailing space, and an empty string is '- ""' (quoted).
+    //
+    // A leading '-' is a list item only inside an ARRAY frame (Sec. 5.2): at
+    // object scope the whole line is an ordinary key-value line whose key
+    // happens to start with '-' ("k:\n  - a: 1" decodes as the key "- a").
+    if (content.size() >= 2 && content[0] == '-' && content[1] == ' ' &&
+        curFrame->type == 'A') {
       addComma(stack, out);
       curFrame->first = false;
       if (curFrame->type == 'A') curFrame->itemCount++;   // one element of the enclosing array (scalar or nested)
       std::string_view val = content.substr(2);
+      // Sec. 10 / Appendix B.5: "- key: value" carries the object item's first
+      // field ON the hyphen line. Open the item's object frame here, rewrite
+      // the line to its virtual child position (hyphen + 2) and re-classify it,
+      // so the carried field behaves exactly like an ordinary field line --
+      // scalars, "[]"/"{}", a nested "key:" scope and a carried "key[N]:" or
+      // "key[N]{...}:" header all follow from the normal dispatch. The '['
+      // forms stay out of this branch: "- [M]: ..." is the list item's OWN
+      // nested array header (Sec. 9.2/9.4), not a carried field.
+      {
+        size_t cpos = toonFindFirstUnquoted(val, ':');
+        if (cpos == std::string_view::npos && toonQuoteLeftOpen(val))
+          cpos = val.find(':');
+        // Guard: a '{'-leading remainder is an inline JSON object element
+        // ("- {\"a\":1}"), accepted before this branch existed via
+        // toonJsonQuoteBare -- the colon scan is brace-unaware and would carve
+        // a garbage key ("{\"a\"") out of it. The spec's B.5 dispatch has no
+        // inline-object case either, so keep the pre-existing element reading.
+        if (cpos != std::string_view::npos && val.front() != '[' && val.front() != '{') {
+          out += '{';
+          if (stack.size() >= asvJSONValue::MAX_NESTING_DEPTH)
+            throw asvJSONError("TOON: nesting too deep");
+          stack.push_back({'O', true, indent, true, false, 0, 0, {}, -1});
+          curFrame = &stack.back();   // reindex after push (vector may reallocate)
+          content = val;
+          indent += 2;                // carried field stands at hyphen + 2 (Sec. 10 depth model)
+          goto classify;
+        }
+      }
       // nested array header form "- [M]: ..." / "- [M]" (spec Sec. 9.2/Sec. 9.4)
       size_t arrLen = 0;
       if (toonParseListArrayHeader(val, arrLen)) {
@@ -951,11 +1180,24 @@ inline std::string toonToJson(std::string_view input) {
         }
         continue;
       }
+      // Spec Sec. 14.2: a fields-bearing header ("[1]{a}:") is not a nested
+      // array form in list-item position -- toonParseListArrayHeader already
+      // refused it (the ']' is not followed by ':'), and quoting it as a
+      // string would silently swallow the row too. Report it by name.
+      if (!val.empty() && val.front() == '[') {
+        size_t rb2 = toonFindFirstUnquoted(val.substr(1), ']');
+        if (rb2 != std::string_view::npos && rb2 + 2 < val.size() &&
+            val[rb2 + 1 + 1] == '{')
+          throw asvJSONError("TOON: fields-bearing header in list item at line " + std::to_string(li + 1));
+      }
       out += toonJsonQuoteBare(val, static_cast<int>(li) + 1);
       continue;
     }
-    // bare "-" means an inline object list item
-    if (content == "-") {
+    // bare "-" means an inline object list item -- but only inside an ARRAY
+    // frame (Sec. 5.2/10). At object scope it is not a line this format can
+    // place; leaving it to the kv/unrecognized path reports a named error
+    // instead of splicing a stray '{' into an object.
+    if (content == "-" && curFrame->type == 'A') {
       addComma(stack, out);
       curFrame->first = false;
       if (curFrame->type == 'A') curFrame->itemCount++;   // one object element of the enclosing array
@@ -982,6 +1224,14 @@ inline std::string toonToJson(std::string_view input) {
       while (!key.empty() && key.back() == ' ') key = key.substr(0, key.size() - 1);
 
       std::string keyStr = toonDecodeKey(key);
+
+      // Sec. 14.2: a key may appear only once per object ("a: 1\na: 2" is an
+      // error, not last-wins). Keys set by an array header land in the same
+      // frame->keys vector, so both spellings of a member share one guard.
+      for (const auto& pk : curFrame->keys)
+        if (pk == keyStr)
+          throw asvJSONError("TOON: duplicate key at line " + std::to_string(li + 1));
+      curFrame->keys.push_back(keyStr);
 
       std::string_view valPart = content.substr(colonPos + 1);
       while (!valPart.empty() && valPart.front() == ' ') valPart = valPart.substr(1);

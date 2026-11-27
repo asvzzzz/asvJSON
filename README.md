@@ -750,14 +750,26 @@ address:
   city: NYC
 ```
 
-Decoder note, for hand-written input only (the encoder emits none of these): a list
-item's value is `content.substr(2)`, and `content` comes from `stripIndent`, which
-ltrims **only** -  the trailing whitespace of the line survives. So a bare `- ` is
-two characters, matches the `- ` guard, and yields one **empty-string** element
-(`[""]`), not the object item that a bare `-` with no trailing space opens (`[{}]`).
-What follows the hyphen-space is the element: `-  ` (two spaces) is a one-space
-string, and `-<TAB>` is neither form -  it misses both guards and is read as the
-root scalar string `"-<TAB>"`.
+Decoder note, for hand-written input only (the encoder emits none of these): every
+line goes through a pre-pass first -  whole-line `#` comments are dropped without
+interpretation (a comment never opens, closes or shifts a scope, and a comment
+between tabular rows keeps the table alive), and trailing spaces (U+0020 only, not
+a tab) are trimmed from every line. So a bare `- ` arrives as the bare marker and
+is one **empty-object** item (`[{}]`), exactly like `-` with no trailing space; the
+empty STRING item is the quoted form `- ""`. A tab is not a space: `-<TAB>` misses
+both markers and is read as the root scalar string `"-<TAB>"`.
+
+Strict validation (no lenient recoveries): declared-length and row-width mismatches
+(`array length mismatch (declared N, got M)`, `row N has X values, expected Y`),
+duplicate sibling keys, a field name repeated inside one field list, inline content
+on a fields-bearing header (`items[2]{a,b}: 1,2`), a keyless array header outside
+the root position, malformed bracket segments (`v[-1]:`), and every indentation
+violation -  a depth jump, an over-indented line under a scalar, and a key-value
+line at the item depth of a list-form array (there only `- ` list items live) -
+are named errors and leave no document behind. A `key:` with nothing after the
+colon always opens an OBJECT; the empty array is the inline spelling `key: []`.
+This format has no repeat or previous-value shorthand: `x*3` and `^` inside a row
+are ordinary string cells (unlike GOON, which has both).
 
 Decoder robustness: a UTF-8 BOM at the start is stripped (it used to become part
 of the first key's name). A pure all-digit declared array length over 1e9 is

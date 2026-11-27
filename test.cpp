@@ -11517,14 +11517,12 @@ TEST(testTOONReviewFollowups) {
 			ASSERT_EQ(d2.get("d")->str_data, std::string("null"));
 		}
 	}
-	// 5. A bare "- " decodes to ONE EMPTY-STRING element, not an object item.
-	// The subtlety is that content comes from stripIndent, which LTRIMS ONLY:
-	// the trailing whitespace of the source line survives, so "- " is still two
-	// characters and matches the size-2 / content[1] == ' ' guard, taking the
-	// list-item branch with val = content.substr(2) == "". The bare-dash branch
-	// that opens an object item never runs. Documented as-is (an earlier comment
-	// here claimed content was trimmed before the test, which it is not); the
-	// encoder never writes this form, so only hand-written input reaches it.
+	// 5. "- " (hyphen + spaces) decodes to ONE EMPTY-OBJECT item, exactly like
+	// the bare "-": Sec. 12 trims trailing spaces from every line in the
+	// pre-pass, so the line arrives at the classifier as the bare marker, and
+	// Sec. 10 spells the empty-object list item with that marker. An empty
+	// STRING item is the quoted form `- ""` (pinned below). The encoder writes
+	// the bare "-" too, so enc -> dec -> enc is stable.
 	{
 		asvJSON j;
 		ASSERT(j.fromTOON("- \n"));
@@ -11533,12 +11531,12 @@ TEST(testTOONReviewFollowups) {
 			ASSERT_EQ(j.getRoot()->type, asvJSONValue::ARRAY);
 			ASSERT_EQ(j.getRoot()->size(), size_t(1));
 			if (j.getRoot()->size() == 1) {
-				ASSERT_EQ(j.getRoot()->get(0)->type, asvJSONValue::STRING);
-				ASSERT_EQ(j.getRoot()->get(0)->str_data, std::string(""));
+				ASSERT_EQ(j.getRoot()->get(0)->type, asvJSONValue::OBJECT);
+				ASSERT_EQ(j.getRoot()->get(0)->size(), size_t(0));
 			}
 		}
-		// "-" with NO trailing space is a different form: the bare-dash branch,
-		// which opens an OBJECT item. The two differ by that one space.
+		// "-" with NO trailing space is the same item: after the §12 trim the
+		// two spellings are one line.
 		asvJSON bare;
 		ASSERT(bare.fromTOON("-\n"));
 		if (bare.getRoot()) {
@@ -11547,17 +11545,15 @@ TEST(testTOONReviewFollowups) {
 			if (bare.getRoot()->size() == 1)
 				ASSERT_EQ(bare.getRoot()->get(0)->type, asvJSONValue::OBJECT);
 		}
-		// The element is whatever follows the hyphen-space, not the empty string
-		// by accident: two trailing spaces is a one-space string.
+		// Two trailing spaces collapse the same way - the strip is not a
+		// single-character trim, so "-  " is not the one-space string either.
 		asvJSON two;
 		ASSERT(two.fromTOON("-  \n"));
-		if (two.getRoot() && two.getRoot()->size() == 1) {
-			ASSERT_EQ(two.getRoot()->get(0)->type, asvJSONValue::STRING);
-			ASSERT_EQ(two.getRoot()->get(0)->str_data, std::string(" "));
-		}
-		// A tab after the hyphen is neither: content[1] is a tab, so it misses
-		// both the hyphen-space guard and the bare-dash comparison and falls
-		// through to the root-scalar branch.
+		if (two.getRoot() && two.getRoot()->size() == 1)
+			ASSERT_EQ(two.getRoot()->get(0)->type, asvJSONValue::OBJECT);
+		// A tab after the hyphen is neither: §12 trims U+0020 only, so content[1]
+		// is a tab - it misses both the hyphen-space guard and the bare-dash
+		// comparison and falls through to the root-scalar branch.
 		asvJSON tab;
 		ASSERT(tab.fromTOON("-\t\n"));
 		if (tab.getRoot()) {
@@ -11734,6 +11730,169 @@ TEST(testTOONReviewFixes2) {
 			ASSERT_EQ(row->getConst("c}d")->getString(), std::string("y"));
 		}
 	}
+}
+
+// TOON spec matrix (strict mode, the calibration source is the format's own
+// specification): Sec. 5.1 comment pre-pass, Sec. 12 trailing-space trimming,
+// Sec. 7.2/7.3 '#' quoting, Sec. 9.4's "only list-item lines live at item
+// depth", Sec. 10's "- key: value" object items on BOTH sides of the wire, and
+// the Sec. 14.1/14.2/14.3 named errors (a rejected document leaves no root).
+TEST(testToonSpecMatrix) {
+	auto dec = [](const char* src, const char* want) {
+		asvJSON j;
+		ASSERT(j.fromTOON(std::string_view(src)));
+		std::string out;
+		if (j.getRoot()) out = j.serialize();
+		ASSERT_EQ(out, std::string(want));
+	};
+	auto decFail = [](const char* src, const char* errFragment) {
+		asvJSON j;
+		ASSERT(!j.fromTOON(std::string_view(src)));
+		std::string err = j.getLastError();
+		ASSERT(err.find(errFragment) != std::string::npos);
+		ASSERT(j.getRoot() == nullptr);   // no stale tree behind the error
+	};
+	auto roundTrip = [](const char* json) {
+		asvJSON j;
+		ASSERT(j.parse(std::string_view(json)));
+		std::string s = j.toTOON();
+		asvJSON b;
+		ASSERT(b.fromTOON(std::string_view(s)));
+		std::string back;
+		if (b.getRoot()) back = b.serialize();
+		ASSERT_EQ(back, std::string(json));
+		ASSERT_EQ(b.toTOON(), s);   // Sec. 4 fixed point: enc(dec(x)) == enc(x)
+	};
+
+	// Sec. 5.1: a comment line is dropped by a lexical pre-pass and never
+	// opens, closes or shifts a scope - not between rows, items or fields.
+	dec("t[2]{a}:\n  1\n# note\n  2\n", "{\"t\":[{\"a\":1},{\"a\":2}]}");
+	dec("k[2]:\n  - 1\n  # c\n  - 2\n", "{\"k\":[1,2]}");
+	dec("a:\n  b: 1\n  # inner\n  c: 2\n", "{\"a\":{\"b\":1,\"c\":2}}");
+	dec("# only a comment\n", "{}");
+	dec("  # space-indented comment\ntop: 1\n", "{\"top\":1}");
+	dec("a: 1\nb: x # not a comment\n", "{\"a\":1,\"b\":\"x # not a comment\"}");
+	// A tab before '#' is not indentation (Sec. 12 trims U+0020 only), so the
+	// line is content, and content starting with '#' is not a comment.
+	decFail("\t# not a comment\ntop: 1\n", "unrecognized line 1");
+
+	// Sec. 12: trailing spaces are trimmed from every line. "- " therefore
+	// arrives as the bare marker and is an empty-object list item (Sec. 10),
+	// not an empty-string element; the quoted '- ""' spelling is the string.
+	dec("a: 1  \n", "{\"a\":1}");
+	dec("t[1]{a}:   \n  1\n", "{\"t\":[{\"a\":1}]}");
+	dec("- \n", "[{}]");
+	dec("-  \n", "[{}]");
+	dec("-\t\n", "\"-\\t\"");
+	dec("a[1]: \"\"\n", "{\"a\":[\"\"]}");
+
+	// Sec. 7.2/7.3: a '#' at the front of a key, value or root scalar is
+	// quoted on the way out, so re-reading cannot mistake the line for a
+	// comment; a '#' elsewhere stays bare.
+	{
+		asvJSON j;
+		ASSERT(j.parse(std::string_view("{\"#k\":1,\"v\":\"#hashtag\",\"w\":\"x#y\"}")));
+		std::string s = j.toTOON();
+		ASSERT(s.find("\"#k\":") != std::string::npos);
+		ASSERT(s.find("\"#hashtag\"") != std::string::npos);
+		ASSERT(s.find("w: x#y") != std::string::npos);
+		roundTrip("{\"#k\":1,\"v\":\"#hashtag\",\"w\":\"x#y\"}");
+	}
+	roundTrip("\"#root\"");
+
+	// Sec. 6 / Sec. 14.2: header grammar defects are named errors, not keys.
+	decFail("t[1]{a}: 9\n  1\n", "inline content on a fields-bearing header");
+	decFail("t[1]{}:\n  1\n", "empty field list entry");
+	decFail("t[1]{a,a}:\n  1,2\n", "duplicate field name in header");
+	decFail("v[-1]: 1\n", "invalid array length in header");
+	decFail("k:\n  [2]: x,y\n", "keyless array header outside root position");
+	decFail("a: 1\n[2]: x,y\n", "keyless array header outside root position");
+	decFail("k[1]:\n  - [1]{a}: 1\n", "fields-bearing header in list item");
+
+	// Sec. 8 / Sec. 14.2: indentation invariants.
+	decFail("a: 1\n  b: 2\n", "unexpected indentation at line 2");   // over-indent under a scalar
+	decFail("a:\n    b: 1\n", "unexpected indentation at line 2");   // depth jump
+	decFail("a:\n      b: 1\n", "unexpected indentation at line 2"); // depth jump +2
+
+	// Sec. 9.4: at the item depth of a list-form array ONLY list-item lines
+	// live; the first other line ends the scope and Sec. 8 makes it an
+	// over-indent error. Without the rule the stray field rode into the array
+	// body and the CORE parser diagnosed the mangled document instead.
+	decFail("items[2]:\n  - a\n  - b\n  x: 1\n", "unexpected indentation at line 4");
+	decFail("items[2]:\n  x: 1\n  y: 2\n", "unexpected indentation at line 2");
+	dec("items[2]:\n  - a\n  - b\n", "{\"items\":[\"a\",\"b\"]}");
+
+	// Sec. 14.3: duplicate sibling keys are an error (no last-write-wins).
+	decFail("a: 1\na: 2\n", "duplicate key at line 2");
+	decFail("x:\n  a: 1\n  a: 2\n", "duplicate key at line 3");
+
+	// Sec. 14.1: declared counts are enforced in strict mode - inline cells,
+	// list items and tabular rows all must match; row widths too. A cell like
+	// `x*3` is an ordinary string: this format has no repeat shorthand.
+	decFail("k[5]: 1,2\n", "array length mismatch (declared 5, got 2)");
+	decFail("t[2]{a,b}:\n  1,2\n", "tabular array length mismatch (declared 2, got 1)");
+	decFail("t[1]{a,b}:\n  1\n", "has 1 values, expected 2");
+	dec("t[3]{a}:\n  x*3\n  y\n  z\n", "{\"t\":[{\"a\":\"x*3\"},{\"a\":\"y\"},{\"a\":\"z\"}]}");
+	dec("t[1]{a}:\n  ^\n", "{\"t\":[{\"a\":\"^\"}]}");   // no caret/previous-value shorthand
+
+	// Sec. 5.2: a leading hyphen is a list item only at the item depth of an
+	// array in list form. At object scope the line is classified by the other
+	// classes - here a key-value line whose key is literally "- a".
+	dec("k:\n  - a: 1\n", "{\"k\":{\"- a\":1}}");
+	decFail("k:\n  - 1\n", "unrecognized line 2");
+	decFail("k:\n  -\n", "unrecognized line 2");
+
+	// Sec. 10: an object list item carries its FIRST field on the hyphen line
+	// (decoder side) - scalar, opened scope, nested header, inline empty
+	// forms, the bare marker for an empty object, and a carried table header.
+	dec("k[1]:\n  - a: 1\n", "{\"k\":[{\"a\":1}]}");
+	dec("k[1]:\n  - a: 1\n    b: 2\n", "{\"k\":[{\"a\":1,\"b\":2}]}");
+	dec("- a: 1\n- b: 2\n", "[{\"a\":1},{\"b\":2}]");
+	dec("k[1]:\n  - a:\n      x: 1\n", "{\"k\":[{\"a\":{\"x\":1}}]}");
+	dec("k[2]:\n  - a:\n      x: 1\n    b: 2\n  - a: 3\n", "{\"k\":[{\"a\":{\"x\":1},\"b\":2},{\"a\":3}]}");
+	dec("k[1]:\n  - a[2]: 1,2\n", "{\"k\":[{\"a\":[1,2]}]}");
+	dec("k[1]:\n  - a: []\n    b: 2\n", "{\"k\":[{\"a\":[],\"b\":2}]}");
+	dec("k[1]:\n  - a: {}\n", "{\"k\":[{\"a\":{}}]}");
+	dec("k[1]:\n  -\n", "{\"k\":[{}]}");
+	dec("k[1]:\n  - t[1]{a}:\n      1\n", "{\"k\":[{\"t\":[{\"a\":1}]}]}");
+
+	// Sec. 9.4 / Sec. 10 (encoder side): object items open with "- <field>"
+	// and their remaining fields sit at hyphen + 2; an array item is the
+	// "- [M]: ..." hyphen header; an empty object item is the bare "-".
+	roundTrip("{\"users\":[{\"name\":\"a\",\"age\":1},{\"name\":\"b\",\"age\":2}]}");
+	{
+		asvJSON j;
+		ASSERT(j.parse(std::string_view("{\"users\":[{\"name\":\"a\",\"age\":1}]}")));
+		std::string s = j.toTOON();
+		ASSERT(s.find("- name: a\n    age: 1") != std::string::npos);
+	}
+	roundTrip("{\"v\":[[1,2],[3]]}");
+	{
+		asvJSON j;
+		ASSERT(j.parse(std::string_view("{\"v\":[[1,2]]}")));
+		std::string s = j.toTOON();
+		ASSERT(s.find("- [2]: 1,2") != std::string::npos);
+	}
+	roundTrip("{\"v\":[[{\"a\":1}]]}");   // "- [1]:" header, items one deeper (Sec. 9.4)
+	roundTrip("{\"v\":[{}]}");
+	{
+		asvJSON j;
+		ASSERT(j.parse(std::string_view("{\"v\":[{}]}")));
+		std::string s = j.toTOON();
+		ASSERT(s.find("\n  -\n") != std::string::npos);
+	}
+
+	// Sec. 7.1 / Sec. 12: a raw HTAB inside a quoted value is data (the line
+	// model trims U+0020 only), and the encoder escapes control bytes on the
+	// way out so the round trip is exact.
+	dec("s: \"a\tb\"\n", "{\"s\":\"a\\tb\"}");
+	roundTrip("{\"s\":\"a\\tb\"}");
+
+	// Documented leniencies the matrix must keep: an inline JSON object on the
+	// hyphen line is an element ("- {\"a\":1}"), and a `key: []` field adopts
+	// deeper list items (the empty inline array becomes a list-form scope).
+	dec("v[1]:\n  - {\"a\":1}\n", "{\"v\":[{\"a\":1}]}");
+	dec("k: []\n  - a: 1\n", "{\"k\":[{\"a\":1}]}");
 }
 
 TEST(testToTRON) {
@@ -43306,6 +43465,7 @@ RUN(testCBORFloat16);
 	RUN(testToTOONHeadersStrict);
 RUN(testTOONReviewFixes);
 	RUN(testTOONReviewFollowups);
+	RUN(testToonSpecMatrix);
 	RUN(testTOONReviewFixes2);
 	RUN(testTOONSpecialTypes);
 	RUN(testToonExtras);

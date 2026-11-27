@@ -158,6 +158,10 @@ struct FormatFrame {
 	size_t itemCount = 0; // items emitted so far into this array frame
 	std::string prefix;
 	int childIndent = -1; // indentation of the first entry; -1 = unset
+	// Member keys already emitted into this frame (TOON duplicate-key guard,
+	// spec Sec. 14.2). Appended LAST so every existing positional aggregate
+	// initializer (9 fields) keeps compiling; unused by goon/yaml.
+	std::vector<std::string> keys;
 };
 
 inline std::vector<std::string> splitLines(std::string_view input) {
