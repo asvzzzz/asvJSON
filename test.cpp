@@ -21412,6 +21412,138 @@ TEST(testTRONRoundTripFidelity) {
 }
 
 
+TEST(testTRONSpecMatrix) {
+  // Wave 105 (TRON feature matrix, probe sw111): TRON has no external spec, so
+  // the oracle is the module's own header text plus the library-wide invariants.
+  // Two real fixes are pinned here, plus the rules the matrix confirmed.
+  // 1) A NUMBER lexeme must carry real numeric content. `{"a": -}` tokenized as
+  //    NUMBER "-" and became a raw_number STRING "-", i.e. the decoder invented
+  //    a value from garbage (and the encoder wrote it straight back).
+  {
+    asvJSON j;
+    ASSERT(!j.fromTRON("{\"a\": -}"));
+    ASSERT_EQ(j.getLastError(), std::string("TRON: invalid number: -"));
+    ASSERT(j.getRoot() == nullptr);
+    ASSERT(!j.isChanged());
+    ASSERT(!j.fromTRON("{\"a\": 1.}"));
+    ASSERT(!j.fromTRON("{\"a\": 1e}"));
+    ASSERT(!j.fromTRON("{\"a\": 1e+}"));
+    ASSERT(!j.fromTRON("{\"a\": --1}"));
+    // Well-formed but unrepresentable literals stay exact raw_number STRINGs:
+    // toTRON() writes such a node bare, so rejecting them made the format
+    // refuse its own document (wave 98).
+    ASSERT(j.fromTRON("{\"a\": 18446744073709551615}"));
+    ASSERT(j.getRoot()->get("a")->type == asvJSONValue::STRING);
+    ASSERT(j.getRoot()->get("a")->raw_number);
+    ASSERT(j.fromTRON("{\"a\": 1e999}"));
+    ASSERT(j.getRoot()->get("a")->raw_number);
+    // Leading zeros are lenient (they denote a representable value).
+    ASSERT(j.fromTRON("{\"a\": 0000000000000000000000001}"));
+    ASSERT(j.getRoot()->get("a")->type == asvJSONValue::INT);
+    ASSERT_EQ(j.getRoot()->get("a")->getInt(), int64_t(1));
+  }
+  // 2) A class name may be defined once; the old code silently redefined the
+  //    schema. Also pinned: the property-list rules (newline or `;` terminators,
+  //    a trailing comma, quoted names) and inheritance.
+  {
+    asvJSON j;
+    ASSERT(!j.fromTRON("class A:x\nclass A:y\nA(1)\n"));
+    ASSERT_EQ(j.getLastError(), std::string("TRON: duplicate class definition: A"));
+    ASSERT(j.fromTRON("class A:name,age\nA(\"Alice\",30)\n"));
+    ASSERT(j.fromTRON("class A:name,age\nA(age=30,name=\"Bob\")\n"));
+    ASSERT(j.fromTRON("class A:x,y;A(1,2)\n"));
+    ASSERT(j.fromTRON("class A:\nx,y,\nA(1,2)\n"));
+    ASSERT(j.fromTRON("class A:\"x y\",\"a,b\"\nA(1,2)\n"));
+    ASSERT(j.fromTRON("class A:x,y\nclass B(A):z\nB(1,2,3)\n"));
+    ASSERT(j.fromTRON("class A:x\nclass B(A):y\nclass C(B):z\nC(1,2,3)\n"));
+    // Values are JSON-shaped tokens: a bare identifier is never a string value
+    // (the module header's examples used to suggest otherwise -- docs fixed).
+    ASSERT(!j.fromTRON("class A:name\nA(Alice)\n"));
+    // A bare IDENT with no following '(' is a property, not data (propAhead).
+    // Documented grammar ambiguity: this defines A with {x,A} and roots `1`.
+    ASSERT(j.fromTRON("class A:x\nA 1\n"));
+    ASSERT(j.getRoot()->type == asvJSONValue::INT);
+    // The document root is ONE value: two top-level instances are trailing junk.
+    ASSERT(!j.fromTRON("class A:x,y\nA(1,2)\nA(3,4)\n"));
+    // Instance arity/naming errors are all named.
+    ASSERT(!j.fromTRON("class A:x\nA(1,2)\n"));
+    ASSERT(!j.fromTRON("class A:x,y\nA(1)\n"));
+    ASSERT(!j.fromTRON("class A:x\nA(q=1)\n"));
+    ASSERT(!j.fromTRON("class A:x,y\nA(x=1,x=2)\n"));
+    ASSERT(!j.fromTRON("class A:x,y\nA(1,x=2)\n"));
+    ASSERT(!j.fromTRON("class A:x,y\nA(x=1,2)\n"));
+    ASSERT(!j.fromTRON("Z(1)\n"));
+    ASSERT(!j.fromTRON("class B(C):z\nB(1)\n"));
+    ASSERT(!j.fromTRON("class A:\nA()\n"));
+    // Identifiers are ASCII-only; a quoted property name may hold UTF-8.
+    ASSERT(!j.fromTRON("class A:\xD0\xBB\nA(1)\n"));
+    ASSERT(j.fromTRON("class A:\"\xD0\xBB\"\nA(1)\n"));
+  }
+  // 3) Marker forms and their strictness (wave 79/78 rules hold here too):
+  //    an undecodable payload stays a plain STRING, never a fabricated typed
+  //    value; an out-of-range extension type is a named error.
+  {
+    asvJSON j;
+    ASSERT(j.fromTRON("{\"b\": \"__BASE64__aGk=\"}"));
+    ASSERT(j.getRoot()->get("b")->type == asvJSONValue::BINARY);
+    ASSERT(j.fromTRON("{\"b\": \"__EXT__7__aGk=\"}"));
+    ASSERT(j.getRoot()->get("b")->type == asvJSONValue::EXTENSION);
+    ASSERT_EQ(static_cast<int>(j.getRoot()->get("b")->ext_type), 7);
+    ASSERT(j.fromTRON("{\"t\": \"__TS__1700000000\"}"));
+    ASSERT(j.getRoot()->get("t")->type == asvJSONValue::TIMESTAMP);
+    ASSERT(j.fromTRON("{\"o\": \"__OID__0123456789abcdef01234567\"}"));
+    ASSERT(j.getRoot()->get("o")->type == asvJSONValue::OBJECTID);
+    ASSERT(j.fromTRON("{\"re\": \"__REGEX__ab|ix|\"}"));
+    ASSERT(j.getRoot()->get("re")->type == asvJSONValue::REGEX);
+    ASSERT(j.fromTRON("{\"re\": \"__REGEX__a\\u007Cb|ix|\"}"));   // escaped pipe stays in the pattern
+    ASSERT(j.fromTRON("{\"b\": \"__BASE64__!!!!\"}"));
+    ASSERT(j.getRoot()->get("b")->type == asvJSONValue::STRING);
+    ASSERT(j.fromTRON("{\"o\": \"__OID__1234\"}"));
+    ASSERT(j.getRoot()->get("o")->type == asvJSONValue::STRING);
+    ASSERT(!j.fromTRON("{\"b\": \"__EXT__300__aGk=\"}"));        // ext_type is a signed byte
+    // An offset ISO string decodes to DATETIME; a literal STRING that looks like
+    // a marker or a date keeps its type because the encoder escapes the leading
+    // character (\u0032), and the decoder skips recognition on an escaped token.
+    ASSERT(j.fromTRON("{\"d\": \"1979-05-27T00:32:00-07:00\"}"));
+    ASSERT(j.getRoot()->get("d")->type == asvJSONValue::DATETIME);
+    ASSERT(j.fromTRON("{\"d\": \"\\u0032024-01-01T00:00:00Z\"}"));
+    ASSERT(j.getRoot()->get("d")->type == asvJSONValue::STRING);
+    ASSERT_EQ(j.getRoot()->get("d")->getStringView(), std::string_view("2024-01-01T00:00:00Z"));
+    ASSERT(j.fromTRON("{\"d\": \"2024-01-01T00:00:00\"}"));      // no offset -> STRING
+    ASSERT(j.getRoot()->get("d")->type == asvJSONValue::STRING);
+  }
+  // 4) Self-consistency of the hoisting direction: every accepted document and
+  //    every hoistable tree reaches a byte fixed point through toTRON/fromTRON.
+  {
+    const char* docs[] = {
+      "class A:name,age\nA(\"Alice\",30)\n",
+      "class A:x,y\n[A(1,2),A(3,4)]\n",
+      "class A:x,y\nclass B(A):z\nB(1,2,3)\n",
+      "{\"a\":18446744073709551615}\n",
+      "{\"b\":\"__BASE64__aGk=\",\"d\":\"1979-05-27T00:32:00-07:00\"}\n",
+    };
+    for (const char* d : docs) {
+      asvJSON j;
+      ASSERT(j.fromTRON(d));
+      std::string e1 = j.toTRON();
+      asvJSON k;
+      ASSERT(k.fromTRON(e1));
+      ASSERT(*j.getRoot() == *k.getRoot());
+      std::string e2 = k.toTRON();
+      ASSERT_EQ(e1, e2);
+    }
+    // The encoder's class hoisting never breaks the tree (2-key schema x3).
+    asvJSON src;
+    ASSERT(src.parse(R"([{"a":1,"b":2},{"a":3,"b":4},{"a":5,"b":6}])"));
+    std::string out = src.toTRON();
+    ASSERT(out.find("class ") != std::string::npos);
+    asvJSON back;
+    ASSERT(back.fromTRON(out));
+    ASSERT(*src.getRoot() == *back.getRoot());
+    ASSERT_EQ(back.toTRON(), out);
+  }
+}
+
 TEST(testTRONReviewFixes) {
   // 1. An __EXT__ type outside int8_t must be rejected, not silently truncated.
   //    from_chars parses into an int, so __EXT__300__... used to wrap to 44 via
@@ -44094,6 +44226,7 @@ RUN(testYAMLAnchorExpansionGuard);
 	RUN(testTRONAudit);
 	RUN(testTRONRoundTripFidelity);
 	RUN(testTRONReviewFixes);
+	RUN(testTRONSpecMatrix);
 	RUN(testTRONStringDateTimeRoundTrip);
 	
 	std::cout << "\n--- GOON Serialization Tests ---\n";

@@ -2,10 +2,18 @@
 // TRON (Token Reduced Object Notation) serialization/parsing for asvJSON++
 //
 // JSON superset that hoists repeated property sets into class definitions:
-//   class A: name,age            -- schema for objects with keys {name,age}
-//   A(Alice,30)                  -- positional instantiation
-//   A(name=Alice,age=30)         -- named instantiation
+//   class A:name,age             -- schema for objects with keys {name,age}
+//   A("Alice",30)                -- positional instantiation
+//   A(name="Alice",age=30)       -- named instantiation
 //   class B(A): z                -- inheritance (B = A's props + z)
+// VALUES are always JSON-shaped tokens: a string must be quoted, and a bare
+// identifier is only ever a class name (an IDENT not followed by '(' is an
+// error in a value position). PROPERTY NAMES may be bare (ASCII letters, digits,
+// underscore) or quoted; a bare identifier that starts a line and is followed by
+// '(' ends the property list, which is how `propAhead()` separates the schema
+// section from the data section -- so a bare IDENT with no '(' after a class
+// header is swallowed as another property (`class A:x` + `A 1` defines A with
+// properties {x,A} and leaves `1` as the document's root value).
 // A class is hoisted only for a key set with TWO OR MORE properties that occurs
 // at least twice; a single-property object (e.g. [{"id":1},{"id":2}]) is always
 // serialized inline, since hoisting one property saves nothing.
@@ -33,6 +41,13 @@
 // every other context it emits a syntax error (the tokenizer still produces a
 // SEMICOLON token, but parseValue/parseInstance reject it). This is intentional:
 // the spec does not document `,` or `;` as general-purpose separators.
+// A NUMBER lexeme must carry real numeric content: `-`, `1.`, `1e`, `--1` are
+// errors ("TRON: invalid number: ..."), not raw_number STRINGs. Well-formed but
+// unrepresentable literals (`18446744073709551615`, `1e999`, a padded huge
+// literal) stay exact raw_number STRINGs, because toTRON() writes such a node's
+// text bare and the format must re-read its own output (wave 98).
+// A class name may be defined once: a second `class A:` is
+// "TRON: duplicate class definition: A", not a silent redefinition.
 // Decoder diagnostics are prefixed "TRON: " and carry no line number (unlike the
 // JSON/INI/TOML parsers): the lexer tokenizes the whole document before parsing,
 // so positions are not tracked through to the error sites.
@@ -425,6 +440,35 @@ struct TronTok {
 inline std::string tronUnescape(const std::string& s) {
   try { return unescapeJsonString(s, true); }
   catch (const std::runtime_error&) { throw asvJSONError("TRON: invalid escape in string"); }
+}
+
+// The lexer's NUMBER run is loose: `-`, `1.`, `1e` and `-1e+` all tokenize, so
+// the value path validates the lexeme -- optional sign, digits, an optional
+// fraction with at least one digit after the dot, an optional exponent with at
+// least one digit after the (optional) sign. Leading zeros stay legal: they are
+// what a padded huge literal carries inside a raw_number STRING, and the value
+// they denote is representable. Junk like a lone `-` used to become the STRING
+// "-" flagged raw_number -- data the encoder then wrote back bare.
+inline bool tronNumberLexemeOk(const std::string& n) {
+  size_t i = 0;
+  if (i < n.size() && (n[i] == '-' || n[i] == '+')) i++;
+  size_t d0 = i;
+  while (i < n.size() && n[i] >= '0' && n[i] <= '9') i++;
+  if (i == d0) return false;                        // no digits at all
+  if (i < n.size() && n[i] == '.') {
+    i++;
+    size_t f0 = i;
+    while (i < n.size() && n[i] >= '0' && n[i] <= '9') i++;
+    if (i == f0) return false;                      // `1.` / `-.`
+  }
+  if (i < n.size() && (n[i] == 'e' || n[i] == 'E')) {
+    i++;
+    if (i < n.size() && (n[i] == '+' || n[i] == '-')) i++;
+    size_t e0 = i;
+    while (i < n.size() && n[i] >= '0' && n[i] <= '9') i++;
+    if (i == e0) return false;                      // `1e` / `1e+`
+  }
+  return i == n.size();                             // trailing junk is not numeric
 }
 
 inline std::vector<TronTok> tronTokenize(std::string_view in, bool allowNaNInfinity = false) {
@@ -855,6 +899,15 @@ asvJSONValue* TronParseState::parseValue(int depth) {
     }
     case TronTokType::NUMBER: {
       std::string n = advance().text;
+      // The lexer grabs a loose run (optional sign, digits, '.', exponent), so
+      // this case can receive a lexeme with no numeric content at all:
+      // `{"a": -}` tokenizes as NUMBER "-" and became a raw_number STRING "-",
+      // i.e. garbage in, invented data out (no other decoder produces such a
+      // value and the encoder never writes one). Reject the malformed lexemes;
+      // well-formed but unrepresentable literals (18446744073709551615, 1e999)
+      // still fall through to the raw_number STRING below (the wave-98 rule).
+      if (!tronNumberLexemeOk(n))
+        throw asvJSONError("TRON: invalid number: " + n);
       bool isDbl = n.find('.') != std::string::npos || n.find('e') != std::string::npos || n.find('E') != std::string::npos;
       // A grammatically valid but unrepresentable literal (out-of-range INT,
       // ERANGE double) is kept as the exact text in a raw_number STRING - the
@@ -992,6 +1045,13 @@ inline bool asvJSON::fromTRON(std::string_view input) {
           allProps.push_back(std::move(p));
         }
       }
+      // A class name may be defined once. Silently overwriting the entry (the
+      // old behavior) re-defined the schema for instances the document had not
+      // reached yet, with no diagnostic -- the same duplicate-definition rule
+      // the TOML/INI/JSON5 decoders apply to keys and tables. toTRON() never
+      // emits two definitions of one name, so rejecting breaks no round trip.
+      if (state.classes.find(name) != state.classes.end())
+        throw asvJSONError("TRON: duplicate class definition: " + name);
       state.classes[name] = {std::move(allProps)};
     }
     // Parse root value. Use a local unique_ptr so that if the trailing-token
