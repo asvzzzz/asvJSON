@@ -13363,6 +13363,101 @@ TEST(testCrossFormatSelfConsistency) {
   }
 }
 
+TEST(testBencodeFeatureMatrix) {
+  // Wave 106 axis 5 (probe sw120): the bencode spec walked end-to-end. The
+  // code was clean; this pins the strictness/leniency split the header names.
+  {
+    asvJSON j;
+    // Integers: signed 64-bit exact bounds; strict lexical rejects (negative
+    // zero, leading zeros, '+', non-digits, empty, 20-digit overflow).
+    ASSERT(j.fromBencode("i0e"));   ASSERT_EQ(j.getRoot()->getInt(), int64_t(0));
+    ASSERT(j.fromBencode("i9223372036854775807e"));
+    ASSERT(j.fromBencode("i-9223372036854775808e"));
+    asvJSON bad;
+    ASSERT(!bad.fromBencode("i-0e"));
+    ASSERT(bad.getLastError().find("negative zero") != std::string::npos);
+    ASSERT(!bad.fromBencode("i007e"));
+    ASSERT(bad.getLastError().find("leading zero") != std::string::npos);
+    ASSERT(!bad.fromBencode("i+5e"));
+    ASSERT(!bad.fromBencode("i1.5e"));
+    ASSERT(!bad.fromBencode("ie"));
+    ASSERT(!bad.fromBencode("i9223372036854775808e"));        // out of range named
+    ASSERT(!bad.fromBencode("i12345678901234567890e"));       // 19-digit bound
+    // Byte strings: valid UTF-8 -> STRING, INVALID UTF-8 -> BINARY (payload
+    // preserved), a NUL inside survives (length-aware, wave 68).
+    ASSERT(j.fromBencode("4:spam"));
+    ASSERT_EQ(j.getRoot()->getStringView(), std::string_view("spam"));
+    ASSERT(j.fromBencode(std::string("3:a" "\0" "b", 5)));
+    ASSERT(j.getRoot()->type == asvJSONValue::STRING);
+    ASSERT_EQ(j.getRoot()->getStringLen(), size_t(3));
+    ASSERT(j.fromBencode(std::string("2:\xC3\x28", 4)));
+    ASSERT(j.getRoot()->type == asvJSONValue::BINARY);       // invalid UTF-8 rule
+    ASSERT(!bad.fromBencode("9:abc"));                        // truncated
+    // Lists/dicts, incl. the permissive reader: unsorted keys ACCEPTED,
+    // duplicate keys last-wins, an int dict key is a NAMED reject.
+    ASSERT(j.fromBencode("li1e4:spami2ee"));
+    ASSERT_EQ(j.getRoot()->size(), size_t(3));
+    ASSERT(j.fromBencode("d3:bbb1:13:aaa1:2e"));
+    ASSERT(j.fromBencode("d3:keyi1e3:keyi2ee"));
+    ASSERT_EQ(j.getRoot()->get("key")->getInt(), int64_t(2));
+    ASSERT(!bad.fromBencode("di0e3:abce"));
+    ASSERT(bad.getLastError().find("key must be a byte string") != std::string::npos);
+    ASSERT(!bad.fromBencode("d4:keepe"));                     // odd pair
+    ASSERT(!bad.fromBencode(""));
+    ASSERT(!bad.fromBencode("e"));
+    ASSERT(!bad.fromBencode("li1eeX"));                       // trailing byte
+  }
+  {
+    // Encoder spellings (documented degradation of the valueless types):
+    // true -> i1e / false -> i0e / null -> 0: and all three re-read as INT /
+    // empty STRING; sorted canonical dict order; the DOUBLE ".0" text stays a
+    // byte string (no number type on decode - text fidelity per the header).
+    asvJSON j;
+    ASSERT(j.parse("true"));   ASSERT_EQ(j.toBencode(), std::string("i1e"));
+    ASSERT(j.parse("false"));  ASSERT_EQ(j.toBencode(), std::string("i0e"));
+    ASSERT(j.parse("null"));   ASSERT_EQ(j.toBencode(), std::string("0:"));
+    ASSERT(j.parse("1.0"));    ASSERT_EQ(j.toBencode(), std::string("3:1.0"));
+    ASSERT(j.parse("\"5\""));  ASSERT_EQ(j.toBencode(), std::string("1:5"));
+    ASSERT(j.parse("{\"b\":2,\"a\":1}"));
+    ASSERT_EQ(j.toBencode(), std::string("d1:ai1e1:bi2ee"));   // sorted
+    asvJSON k;
+    ASSERT(k.fromBencode(j.toBencode()));
+    ASSERT(*j.getRoot() == *k.getRoot());                      // sorted order round-trips
+    ASSERT_EQ(k.toBencode(), j.toBencode());
+  }
+  {
+    // Depth contract both ways: 48 container levels round-trip; the 49th is
+    // rejected on parse AND throws on encode (raw-API tree) - never a crash
+    // and never a 49-container tree that serialize() would null-degrade.
+    std::string wire;
+    for (int i = 0; i < 48; ++i) wire += "l";
+    wire += "i1e";
+    wire.append(48, 'e');
+    asvJSON j;
+    ASSERT(j.fromBencode(wire));
+    std::string back = j.toBencode();
+    ASSERT_EQ(back, wire);
+    std::string wire49;
+    for (int i = 0; i < 49; ++i) wire49 += "l";
+    wire49 += "i1e";
+    wire49.append(49, 'e');
+    asvJSON bad;
+    ASSERT(!bad.fromBencode(wire49));
+    // programmatic 49-deep array
+    std::unique_ptr<asvJSONValue> cur = asvJSONValue::makeInt(1);
+    for (int i = 0; i < 49 && cur; ++i) {
+      auto a = asvJSONValue::makeArray();
+      a->arr->push_back(std::move(cur));
+      cur = std::move(a);
+    }
+    asvJSON deep;
+    deep.setRoot(std::move(cur));
+    bool threw = false;
+    try { deep.toBencode(); } catch (const asvJSONError&) { threw = true; }
+    ASSERT(threw);
+  }
+}
+
 TEST(testBencodeDepthParity) {
   // User review 2026-11-25: bencode's entry guard (`depth > MAX`) accepted 49
   // container levels while core parse()/CBOR/MessagePack accept 48; the extra
@@ -45460,6 +45555,7 @@ RUN(testGOONAudit);
 RUN(testFormatTypeOnEmptySuccess);
 RUN(testCrossFormatSelfConsistency);
 RUN(testBencodeDepthParity);
+	RUN(testBencodeFeatureMatrix);
 RUN(testUBJSONTypedMatrix);
 RUN(testPointerLenientTilde);
 RUN(testYamlTaggedFoldAndRecursionBudget);
