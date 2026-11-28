@@ -12,12 +12,19 @@
 //   escapes, and nests objects as [table] headers in pretty mode or as inline
 //   tables in compact mode (toTOML(false)). A TOML -> JSON -> TOML round-trip
 //   is one-way with respect to those three forms.
-// - BINARY and DATETIME do not round-trip: toTOML() emits them as a base64
-//   string / formatted date-time string, and fromTOML() decodes both back as
-//   STRING (they cannot be retagged without an external schema). This includes
-//   the RFC 3339 form `t = 2024-01-01T00:00:00Z`, which decodes to STRING. A
-//   DATETIME whose instant gmtimeSafe cannot convert renders as the QUOTED
-//   string "null" (a bare `null` is not valid TOML), so it re-parses as STRING.
+// - BINARY does not round-trip: toTOML() emits it as a base64 string and
+//   fromTOML() decodes that back as STRING (it cannot be retagged without an
+//   external schema). DATETIME does round-trip, by accident of the pipeline:
+//   toTOML() writes the bare RFC 3339 text and the core parser auto-typing
+//   retypes the quoted text as a DATETIME -- so an OFFSET date-time
+//   (`t = 1979-05-27T07:32:00Z`, ms + tz offset included) comes back DATETIME,
+//   while a local date / local date-time / local time (no offset) comes back
+//   STRING, because the core only types the fully-offset form. The RFC 3339
+//   space-separated spelling (`t = 1979-05-27 07:32:00Z`) is accepted by the
+//   TOML grammar but stays a STRING here -- the core's date auto-typing knows
+//   only the `T` delimiter. A DATETIME whose
+//   instant gmtimeSafe cannot convert renders as the QUOTED string "null" (a
+//   bare `null` is not valid TOML), so it re-parses as STRING.
 // - REGEX, OBJECTID, TIMESTAMP, EXTENSION and CUSTOM_TAG have no TOML form
 //   either: toTOML() writes them as text (the pattern only, the 24-hex, the
 //   epoch seconds, the base64 payload, the Extended-JSON text), so fromTOML()
@@ -25,10 +32,10 @@
 //   case for them at all and the member was dropped SILENTLY, so the key
 //   disappeared from the document (a {"r":{"$regex":"abc"}} tree produced an
 //   EMPTY TOML document).
-// - Mixed-type arrays are accepted, a lenient extension: TOML 1.0 requires an
-//   array to be homogeneous ("data types may not be mixed"), but fromTOML()
-//   parses `[1, "two"]` without complaint. It has to: toTOML() writes whatever
-//   JSON array it is given, so a mixed array must survive the round-trip.
+// - Mixed-type arrays are accepted, exactly as the specification requires:
+//   TOML 1.0 says "Values of different types may be mixed" (homogeneity was a
+//   0.4-era rule). It has to be lenient anyway: toTOML() writes whatever JSON
+//   array it is given, so a mixed array must survive the round-trip.
 // - Multi-line inline tables are accepted, a lenient extension: TOML 1.0
 //   allows no newline inside `{...}`, but continuation lines are gathered until
 //   the braces balance and a '#' comment on a continuation line is dropped, so
@@ -41,12 +48,27 @@
 //   to "foobar". Only an ACTIVE trailing backslash (an odd run, so the last
 //   one is not itself escaped) lets a single-line string span lines; a string
 //   with no continuation still fails as unterminated.
-// - Date/time validation is deliberately weak: tomlDateTimeEnd() checks only
-//   the date prefix month (1-12) and day (1-31) ranges, so the time fields go
-//   unvalidated -- `2024-01-01T99:99:99Z` decodes to the STRING
-//   "2024-01-01T99:99:99Z" rather than being rejected. A malformed date
-//   prefix (month/day out of range, e.g. `2024-13-01`) is NOT a date at all and
-//   fails the numeric parse ("invalid number").
+// - Date/time value validation is deliberately weak: tomlDateTimeEnd() checks
+//   the date prefix month (1-12) and day (1-31) ranges and that the time tail is
+//   time-SHAPED (`HH:MM:SS` + optional fraction + optional offset), but the time
+//   field VALUES go unvalidated -- `2024-01-01T99:99:99Z` decodes to the STRING
+//   "2024-01-01T99:99:99Z" rather than being rejected. A malformed date prefix
+//   (month/day out of range, e.g. `2024-13-01`) is NOT a date at all and fails
+//   the numeric parse ("invalid number"); the same now holds for a tail that is
+//   not time-shaped, e.g. `1979-05-27T07:32` (seconds omitted, a TOML 1.1 form)
+//   or `1979-05-27ZZZ` -- TOML has no bare strings, so they are errors, not
+//   STRING values.
+// - Enforced strictly (the TOML 1.0.0 text/ABNF, all pinned by
+//   testTomlSpecConformance): a bare key must be non-empty (`= 1` is a named
+//   error, not a dropped line); a quoted key takes the exact basic/literal string
+//   rules (an unlisted escape and a raw control byte are errors, the same way a
+//   VALUE rejects them, so `"a\q" = 1` no longer morphs into the key "aq");
+//   control characters other than tab are rejected inside comments; a
+//   multi-line string may sit next to at most two of its own delimiter quotes
+//   (mlb-quotes / mll-quotes = 1*2), so the spec's INVALID
+//   `'''Here are fifteen apostrophes: ''''''''''''''''''` is a named error while
+//   `''''That,' she said...''''` (run of one) stays legal; raw control bytes are
+//   rejected inside multi-line strings too (the single-line forms always were).
 // - Table redefinition is scoped to the resolved tree: a repeated `[a.b]`
 //   header is an error, but `[items.s]` after a new `[[items]]` element is
 //   accepted, because every reference to an array of tables resolves to its
@@ -309,7 +331,24 @@ inline std::string_view trimSV(std::string_view s) {
   return s;
 }
 
-// Parse a single TOML key (bare or quoted), advances s past it
+// True when the byte may stand raw inside a TOML string. Every form forbids the
+// C0 controls other than tab and forbids U+007F (ABNF basic-unescaped /
+// literal-char / mlb-unescaped / mll-char stop at %x20); a multi-line form also
+// takes the line-break bytes, which are its content, not a delimiter.
+inline bool tomlRawCharOk(char c, bool multiline) {
+  unsigned char u = static_cast<unsigned char>(c);
+  if (u == 0x09) return true;
+  if (multiline && (u == 0x0A || u == 0x0D)) return true;
+  if (u < 0x20 || u == 0x7F) return false;
+  return true;
+}
+
+// Parse a single TOML key (bare or quoted), advances s past it.
+// TOML 1.0.0: quoted-key = basic-string / literal-string, so a quoted key takes
+// the SAME escape and control-character rules as a value -- an unlisted escape
+// is an error, not a dropped backslash, and a raw control byte never lands in a
+// key (the value parser has rejected both since forever; the key parser used to
+// accept them, so `"a\q" = 1` silently became the key "aq").
 inline std::string parseTomlKey(std::string_view& s) {
   s = trimSV(s);
   if (s.empty()) return "";
@@ -330,11 +369,13 @@ inline std::string parseTomlKey(std::string_view& s) {
         else if (c == 'f') key += '\f';
         else if (c == 'u') { consumeUnicodeEscape(s, 4, key); }
         else if (c == 'U') { consumeUnicodeEscape(s, 8, key); }
-        else key += c;
+        else throw asvJSONError("unknown escape sequence in key");
         continue;
       }
       if (c == '\\') { escape = true; continue; }
       if (c == '"') break;
+      if (!tomlRawCharOk(c, false))
+        throw asvJSONError("raw control character in quoted key");
       key += c;
     }
   } else if (s[0] == '\'') {
@@ -343,6 +384,8 @@ inline std::string parseTomlKey(std::string_view& s) {
       if (s.empty()) throw asvJSONError("unterminated quoted key");
       char c = s[0]; s.remove_prefix(1);
       if (c == '\'') break;
+      if (!tomlRawCharOk(c, false))
+        throw asvJSONError("raw control character in literal key");
       key += c;
     }
   } else {
@@ -399,6 +442,11 @@ inline std::vector<std::string> parseTomlKeyPath(std::string_view& s) {
       throw asvJSONError("invalid character after key");
     break;
   }
+  // ABNF: key = simple-key / dotted-key and unquoted-key = 1*(...), so a key is
+  // never absent. `= 1` used to reach here with an empty key part and the whole
+  // line was dropped, turning garbage into an EMPTY document (the spec's own
+  // example marks it INVALID; only the quoted form "" is a legal empty key).
+  if (keys.empty()) throw asvJSONError("TOML: key expected");
   return keys;
 }
 
@@ -567,15 +615,71 @@ inline std::string_view stripComment(std::string_view line, bool& inBasic, bool&
     }
     if (c == '"' && !inLiteral) { inBasic = !inBasic; continue; }
     if (c == '\'' && !inBasic) { inLiteral = !inLiteral; continue; }
-    if (!inBasic && !inLiteral && c == '#') return line.substr(0, i);
+    if (!inBasic && !inLiteral && c == '#') {
+      // Spec: control characters other than tab (U+0000-U+0008, U+000A-U+001F,
+      // U+007F) are not permitted in comments. The comment text is dropped, so
+      // an unvalidated one silently swallowed garbage -- `a = 1 # <NUL>` parsed
+      // as a clean document. A CR is in the forbidden set on purpose: TOML 1.0
+      // knows only LF and CRLF as newlines, so a bare CR (a legacy-Mac break)
+      // never appears in a conforming comment either.
+      for (size_t j = i + 1; j < line.size(); j++) {
+        unsigned char u = static_cast<unsigned char>(line[j]);
+        if (u == 0x09 || u == 0x0A) continue; // tab; LF cannot occur inside a line
+        if (u < 0x20 || u == 0x7F) throw asvJSONError("TOML: control character in comment");
+      }
+      return line.substr(0, i);
+    }
   }
   return line;
 }
 
+// ABNF partial-time = time-hour ":" time-minute ":" time-second [ time-secfrac ].
+// The SHAPE is checked, the field VALUES are not (see the header note on the
+// deliberately weak date validation). Returns the offset just past the time, or
+// 0 when `s` does not continue with a time-shaped token.
+inline size_t tomlTimeEnd(std::string_view s, size_t p) {
+  if (p + 8 > s.size()) return 0;
+  for (size_t i = 0; i < 8; i++) {
+    char c = s[p + i];
+    if (i == 2 || i == 5) { if (c != ':') return 0; }
+    else if (!std::isdigit(static_cast<unsigned char>(c))) return 0;
+  }
+  p += 8;
+  if (p < s.size() && s[p] == '.') {
+    size_t d = p + 1;
+    while (d < s.size() && std::isdigit(static_cast<unsigned char>(s[d]))) d++;
+    if (d == p + 1) return 0; // a lone '.' is not a fractional part
+    p = d;
+  }
+  return p;
+}
+
+// ABNF time-offset = "Z" / time-numoffset, time-numoffset = ("+"/"-") HH ":" MM.
+// Returns the offset past the offset (unchanged when there is none), 0 on a
+// malformed one.
+inline size_t tomlOffsetEnd(std::string_view s, size_t p) {
+  if (p >= s.size()) return p;
+  if (s[p] == 'Z') return p + 1;
+  if (s[p] == '+' || s[p] == '-') {
+    if (p + 6 > s.size()) return 0;
+    for (size_t i = 1; i <= 5; i++) {
+      char c = s[p + i];
+      if (i == 3) { if (c != ':') return 0; }
+      else if (!std::isdigit(static_cast<unsigned char>(c))) return 0;
+    }
+    return p + 6;
+  }
+  return p;
+}
+
 // Length of the leading date/date-time token in `s` (offset-date-time, local
 // date-time, optionally space-separated from the time part), or npos when `s`
-// does not start with one. Month/day ranges are validated; the bare local-time
-// form (HH:MM:SS) is recognised by its own branch in parseTomlValue.
+// does not start with one. Month/day ranges are validated and the time tail must
+// be time-SHAPED (HH:MM:SS with an optional fraction and offset), but the time
+// field VALUES go unvalidated. A date prefix with a malformed tail is NOT a
+// date token at all, so the value falls through to the number path and fails
+// there -- TOML has no bare strings, and the old loose character munch turned
+// `1979-05-27T07:32` (seconds omitted) or `1979-05-27ZZZ` into a STRING.
 inline size_t tomlDateTimeEnd(std::string_view s) {
   if (s.size() < 10 || !std::isdigit(static_cast<unsigned char>(s[0])) ||
       s[4] != '-' || s[7] != '-')
@@ -583,17 +687,18 @@ inline size_t tomlDateTimeEnd(std::string_view s) {
   int month = (s[5] - '0') * 10 + (s[6] - '0');
   int day = (s[8] - '0') * 10 + (s[9] - '0');
   if (month < 1 || month > 12 || day < 1 || day > 31) return std::string_view::npos;
-  auto isDt = [](char ch) {
-    return std::isdigit(static_cast<unsigned char>(ch)) || ch == 'T' || ch == ':' ||
-           ch == '.' || ch == 'Z' || ch == '+' || ch == '-';
-  };
   size_t end = 10;
-  while (end < s.size() && isDt(s[end])) end++;
-  // A space may separate the date and the time (local date-time)
-  if (end < s.size() && s[end] == ' ' && end + 1 < s.size() &&
-      std::isdigit(static_cast<unsigned char>(s[end + 1]))) {
-    end++;
-    while (end < s.size() && isDt(s[end])) end++;
+  // time-delim = "T" / %x20 (the space form only when a digit follows); a
+  // lowercase 't' is not a delimiter in this grammar.
+  bool hasDelim = end < s.size() &&
+                  (s[end] == 'T' || (s[end] == ' ' && end + 1 < s.size() &&
+                                     std::isdigit(static_cast<unsigned char>(s[end + 1]))));
+  if (hasDelim) {
+    size_t t = tomlTimeEnd(s, end + 1);
+    if (t == 0) return std::string_view::npos;
+    size_t o = tomlOffsetEnd(s, t);
+    if (o == 0) return std::string_view::npos;
+    end = o;
   }
   return end;
 }
@@ -815,10 +920,16 @@ inline std::string parseTomlValue(std::string_view s, int depth = 0, bool strict
         // A run of 1-2 unescaped quotes is content; a run of 3+ closes the
         // string with its final three quotes, any earlier quotes in the run
         // keep as content (e.g. `"""""` = two content quotes + the closer).
+        // ABNF ml-basic-body allows at most TWO quotes next to each other
+        // (mlb-quotes = 1*2quotation-mark), so a longer run than
+        // 2 content + 3 closer is content the grammar cannot express --
+        // `str5 = """Here are three quotation marks: """."""` is the spec's
+        // own INVALID example.
         size_t r = 0;
         while (r < s.size() && s[r] == '"') r++;
         size_t total = 1 + r; // including the already-consumed c
         if (total >= 3) {
+          if (total > 5) throw asvJSONError("too many adjacent quotes in multi-line string");
           val.append(total - 3, '"');
           s.remove_prefix(r);
           break;
@@ -827,6 +938,8 @@ inline std::string parseTomlValue(std::string_view s, int depth = 0, bool strict
         s.remove_prefix(r);
         continue;
       }
+      if (!tomlRawCharOk(c, true))
+        throw asvJSONError("raw control character in multi-line string");
       val += c;
     }
     rejectTrailing();
@@ -848,10 +961,14 @@ inline std::string parseTomlValue(std::string_view s, int depth = 0, bool strict
         // A run of 1-2 unescaped quotes is content; a run of 3+ closes the
         // string with its final three quotes, any earlier quotes in the run
         // keep as content (e.g. `'''''` = two content quotes + the closer).
+        // mll-quotes = 1*2apostrophe caps that content part at two, which is
+        // why the spec marks the fifteen-trailing-apostrophes form INVALID:
+        //   apos15 = '''Here are fifteen apostrophes: ''''''''''''''''''
         size_t r = 0;
         while (r < s.size() && s[r] == '\'') r++;
         size_t total = 1 + r; // including the already-consumed c
         if (total >= 3) {
+          if (total > 5) throw asvJSONError("too many adjacent apostrophes in multi-line literal string");
           val.append(total - 3, '\'');
           s.remove_prefix(r);
           break;
@@ -860,6 +977,8 @@ inline std::string parseTomlValue(std::string_view s, int depth = 0, bool strict
         s.remove_prefix(r);
         continue;
       }
+      if (!tomlRawCharOk(c, true))
+        throw asvJSONError("raw control character in multi-line literal string");
       val += c;
     }
     rejectTrailing();

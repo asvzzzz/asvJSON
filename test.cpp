@@ -18854,6 +18854,147 @@ TEST(testTomlGrowthGuards) {
   }
 }
 
+TEST(testTomlSpecConformance) {
+  // Wave 105 (TOML 1.0.0 matrix, probe sw110): five places where the decoder
+  // accepted a document the specification forbids and silently invented data.
+  // The rows also pin the leniencies that stay deliberate.
+  const std::string kCtl = std::string("\"a") + '\x01' + "b\"";   // quoted key with a raw C0 byte
+  const std::string lCtl = std::string("'a") + '\x01' + "b'";
+
+  // 1) A bare key must be non-empty (ABNF unquoted-key = 1*(...)). `= 1` used
+  //    to be dropped and the whole document came back EMPTY.
+  {
+    asvJSON j;
+    ASSERT(!j.fromTOML("= 1\n"));
+    ASSERT_EQ(j.getLastError(), std::string("TOML: key expected"));
+    ASSERT(j.getRoot() == nullptr);
+    ASSERT(!j.isChanged());
+    ASSERT(j.fromTOML("\"\" = \"blank\"\n"));   // the quoted empty key IS legal
+    ASSERT(j.fromTOML("'' = 'blank'\n"));
+  }
+  // 2) A quoted key is a basic/literal string (ABNF quoted-key = basic-string /
+  //    literal-string), so it takes the value parser's escape and control
+  //    rules. Before, `"a\q" = 1` silently became the key "aq".
+  {
+    asvJSON j;
+    ASSERT(!j.fromTOML("\"a\\q\" = 1\n"));
+    ASSERT_EQ(j.getLastError(), std::string("unknown escape sequence in key"));
+    ASSERT(!j.fromTOML(kCtl + " = 2\n"));
+    ASSERT_EQ(j.getLastError(), std::string("raw control character in quoted key"));
+    ASSERT(!j.fromTOML(lCtl + " = 2\n"));
+    ASSERT_EQ(j.getLastError(), std::string("raw control character in literal key"));
+    ASSERT(!j.fromTOML("\"a\x7F\" = 2\n"));     // DEL is not a Char either
+    // Legal escapes still work, and the value side keeps its own names.
+    ASSERT(j.fromTOML("\"a\\tb\" = 1\n"));
+    ASSERT(j.getRoot()->get("a\tb") != nullptr);
+    ASSERT(!j.fromTOML("x = \"a\\q\"\n"));
+    ASSERT_EQ(j.getLastError(), std::string("unknown escape sequence in string"));
+  }
+  // 3) A multi-line string may sit next to at most two of its own delimiter
+  //    quotes (ABNF mlb-quotes / mll-quotes = 1*2). The spec's fifteen-
+  //    apostrophes example is INVALID; a run of one or two stays legal.
+  {
+    asvJSON j;
+    ASSERT(!j.fromTOML("a = '''Here are fifteen apostrophes: '''''''''''''''''''\n"));
+    ASSERT_EQ(j.getLastError(), std::string("too many adjacent apostrophes in multi-line literal string"));
+    ASSERT(!j.fromTOML("x = \"\"\"abc\"\"\"\"\"\"\n"));   // run of six "
+    ASSERT_EQ(j.getLastError(), std::string("too many adjacent quotes in multi-line string"));
+    // The spec's valid forms: run of one inside a literal, two inside a basic.
+    ASSERT(j.fromTOML("str = ''''That,' she said, 'is still pointless.''''\n"));
+    ASSERT_EQ(j.getRoot()->get("str")->getStringView(),
+              std::string_view("'That,' she said, 'is still pointless.'"));
+    ASSERT(j.fromTOML("x = \"\"\"abc\"\".\"\"\"\n"));
+    ASSERT_EQ(j.getRoot()->get("x")->getStringView(), std::string_view("abc\"\"."));
+    ASSERT(j.fromTOML("a = ''''''\n"));                  // 3+3: the empty string
+    ASSERT_EQ(j.getRoot()->get("a")->getStringView(), std::string_view(""));
+    // The escaped form (str5 in the spec) stays legal.
+    ASSERT(j.fromTOML("x = \"\"\"Here are three quotation marks: \"\"\\\".\"\"\"\n"));
+    // The unescaped form is the INVALID one: the closer lands mid-run and the
+    // rest is trailing junk.
+    ASSERT(!j.fromTOML("x = \"\"\"Here are three quotation marks: \"\"\".\"\n"));
+  }
+  // 4) Raw control bytes are forbidden inside multi-line strings too (the
+  //    single-line forms always rejected them). Tab, LF and CR are the
+  //    exceptions the multi-line forms allow.
+  {
+    asvJSON j;
+    ASSERT(!j.fromTOML("x = \"\"\"a\x01" "b\"\"\"\n"));
+    ASSERT_EQ(j.getLastError(), std::string("raw control character in multi-line string"));
+    ASSERT(!j.fromTOML("x = '''a\x01" "b'''\n"));
+    ASSERT_EQ(j.getLastError(), std::string("raw control character in multi-line literal string"));
+    ASSERT(j.fromTOML("x = \"\"\"a\tb\"\"\"\n"));        // tab is content
+    ASSERT_EQ(j.getRoot()->get("x")->getStringView(), std::string_view("a\tb"));
+  }
+  // 5) Control characters other than tab are not permitted in comments; the
+  //    comment text is dropped, so an unvalidated one swallowed garbage.
+  {
+    asvJSON j;
+    ASSERT(!j.fromTOML("a = 1 # \x01" "x\n"));
+    ASSERT_EQ(j.getLastError(), std::string("TOML: control character in comment"));
+    ASSERT(j.fromTOML("a = 1 # ok\ttext\n"));            // tab and DEL-free text
+    ASSERT(j.fromTOML("# \xC9\xAB comment\na = 1\n"));   // non-ASCII comment text
+  }
+  // 6) Date-time: the tail must be time-SHAPED (TOML has no bare strings), but
+  //    the field VALUES stay unvalidated. The offset form decodes to DATETIME
+  //    (the core parser's ISO auto-typing), the local forms stay STRING.
+  {
+    asvJSON j;
+    ASSERT(j.fromTOML("a = 1979-05-27T07:32:00Z\n"));
+    const asvJSONValue* v = j.getRoot()->get("a");
+    ASSERT(v != nullptr);
+    ASSERT(v->type == asvJSONValue::DATETIME);
+    ASSERT_EQ(v->timestamp, static_cast<std::time_t>(296638320));
+    ASSERT_EQ(v->datetime_ms, 0);
+    ASSERT_EQ(v->tz_offset_min, 0);
+    ASSERT(j.fromTOML("a = 1979-05-27T00:32:00-07:00\n"));
+    v = j.getRoot()->get("a");
+    ASSERT(v->type == asvJSONValue::DATETIME);
+    ASSERT_EQ(v->timestamp, static_cast<std::time_t>(296638320));   // same instant
+    ASSERT_EQ(v->tz_offset_min, -420);
+    ASSERT(j.fromTOML("a = 1979-05-27T00:32:00.999999-07:00\n"));   // truncated, not rounded
+    v = j.getRoot()->get("a");
+    ASSERT(v->type == asvJSONValue::DATETIME);
+    ASSERT_EQ(v->datetime_ms, 999);
+    // The DATETIME survives its own encoding (the header used to claim the
+    // opposite for the RFC 3339 form).
+    std::string out = j.toTOML();
+    asvJSON k;
+    ASSERT(k.fromTOML(out));
+    ASSERT(*j.getRoot() == *k.getRoot());
+    // Malformed tails are errors, not STRING values.
+    ASSERT(!j.fromTOML("a = 1979-05-27T07:32\n"));       // seconds omitted (1.1 form)
+    ASSERT(!j.fromTOML("a = 1979-05-27ZZZ\n"));
+    ASSERT(!j.fromTOML("a = 1979-05-27T\n"));
+    ASSERT(!j.fromTOML("a = 1979-05-27t07:32:00Z\n"));   // lowercase 't' is no delimiter
+    ASSERT(!j.fromTOML("a = 1979-05-27T07:32:00+0700\n"));
+    ASSERT(!j.fromTOML("a = 1979-05-27T07:32:00.\n"));
+    // Documented: a time-shaped but out-of-range instant stays a STRING, and so
+    // does the RFC 3339 space-separated form (the core types only 'T').
+    ASSERT(j.fromTOML("a = 2024-01-01T99:99:99Z\n"));
+    ASSERT(j.getRoot()->get("a")->type == asvJSONValue::STRING);
+    ASSERT_EQ(j.getRoot()->get("a")->getStringView(), std::string_view("2024-01-01T99:99:99Z"));
+    ASSERT(j.fromTOML("a = 1979-05-27 07:32:00Z\n"));
+    ASSERT(j.getRoot()->get("a")->type == asvJSONValue::STRING);
+    ASSERT(j.fromTOML("a = 1979-05-27T07:32:00\n"));     // local date-time
+    ASSERT(j.getRoot()->get("a")->type == asvJSONValue::STRING);
+    ASSERT(j.fromTOML("a = 07:32:00\n"));                // local time
+    ASSERT(j.getRoot()->get("a")->type == asvJSONValue::STRING);
+  }
+  // 7) Pinned while at it: the special floats are lowercase-only (the spec's
+  //    "Special float values ... always lowercase"), and mixed-type arrays are
+  //    a TOML 1.0 rule, not a leniency.
+  {
+    asvJSON j;
+    ASSERT(j.fromTOML("a = inf\nb = +nan\nc = -0.0\n"));
+    ASSERT(j.getRoot()->get("b")->type == asvJSONValue::DOUBLE);
+    ASSERT(std::isnan(j.getRoot()->get("b")->getDouble()));
+    ASSERT(!j.fromTOML("a = NaN\n"));
+    ASSERT(!j.fromTOML("a = Infinity\n"));
+    ASSERT(j.fromTOML("a = [1, \"two\", true]\n"));
+    ASSERT_EQ(j.getRoot()->get("a")->size(), size_t(3));
+  }
+}
+
 TEST(testToJSONLines) {
   // Array of objects -> one JSON line per element
   {
@@ -43984,6 +44125,7 @@ RUN(testGOONSpecialValues);
 	RUN(testFromTOML);
 	RUN(testTomlReviewFixes);
 	RUN(testTomlGrowthGuards);
+	RUN(testTomlSpecConformance);
 
 	std::cout << "\n--- JSON Lines Serialization Tests ---\n";
 	// ByteSize Tests
