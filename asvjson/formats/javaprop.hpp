@@ -22,6 +22,21 @@
 // formally allows (`=value`), are rejected on BOTH sides: fromJavaProp() and
 // toJavaProp() each throw "javaprop: empty key", because the object store
 // cannot hold a nameless member and a parsed one could not be re-emitted.
+// A control byte inside a KEY is accepted on parse (the JDK reader does not
+// reject it either) and re-emitted by the encoder as its \uXXXX escape, so the
+// value survives the round-trip; dotenv takes the opposite route and rejects
+// such a key outright (dotenvKeyCharOk) because it has no escaping in keys.
+// An EMPTY document decodes to an empty object -- unlike fromDotenv(), which
+// answers "empty input": an empty .properties file is a legal, meaningful file.
+// toJavaProp() REQUIRES an OBJECT root like toDotenv(): a scalar or array root
+// throws "javaprop: root must be an object" (a flat key=value list has no
+// spelling for a bare value).
+// Bare-value number grammar is the strtod/from_chars leniency shared with INI:
+// a leading '+' is accepted AND a leading-dot float (`.5`) types as DOUBLE --
+// while CSV and TOML keep `.5` a STRING (strict JSON grammar). The split is
+// deliberate per family (wave 83/105), so do not "unify" it without deciding
+// which reading wins. Case-insensitive NaN ("NaN", "NAN") decodes through
+// strtod as the NaN DOUBLE; the writer always emits the lowercase `nan`.
 // Bare values accept a leading `+` as well (e.g. `+5` -> INT 5, `+3.14` -> DOUBLE);
 // the plain JSON grammar rejects a leading sign, and the JDK does not type at all,
 // but this library's bare-value inference follows the same lenient convention as

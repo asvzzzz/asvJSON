@@ -24,7 +24,12 @@
 // no control byte ever lands raw in the file -- keys included: a key is written
 // verbatim (dotenv has no quoted-key form), so a key holding a control byte is
 // rejected as unencodable by both the parser and the encoder rather than
-// emitted with the byte in it. Unknown escape sequences (e.g. \q) are preserved
+// emitted with the byte in it. A raw control byte in a VALUE, by contrast, is
+// accepted on parse and kept byte-exact (the encoder re-emits it as \xHH, so the
+// round-trip holds) -- the asymmetry is deliberate: keys have no escaping, values
+// do. The bare-value number grammar is the shared strtod/from_chars leniency: a
+// leading '+' and a leading-dot float (`.5`) both type as numbers, while CSV and
+// TOML keep `.5` a STRING (strict JSON grammar). Unknown escape sequences (e.g. \q) are preserved
 // verbatim rather than decoded; \' is the one exception, decoded to ' as an
 // input-compat alias inside double quotes (it is not "unknown"). Inline comments
 // are stripped from bare values only when the '#' is preceded by space or tab

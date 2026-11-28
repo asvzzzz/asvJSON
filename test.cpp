@@ -29427,6 +29427,210 @@ TEST(testDotenvAuditFixes) {
   }
 }
 
+TEST(testFlatFormatsFeatureMatrix) {
+  // Wave 105 axis 5 (probe sw113): dotenv / Java Properties / JSON Lines walked
+  // against their own headers. The code was clean, so this test pins the rule
+  // set -- including the deliberate cross-format splits the headers now name.
+  // ============================ dotenv ============================
+  {
+    asvJSON j;
+    ASSERT(j.fromDotenv("K=V\nPORT=8080\nA=true\nB=false\nX=null\nPI=3.14\nE=1e3\n"));
+    ASSERT(j.getRoot()->get("K")->type == asvJSONValue::STRING);
+    ASSERT_EQ(j.getRoot()->get("PORT")->getInt(), int64_t(8080));
+    ASSERT(j.getRoot()->get("A")->type == asvJSONValue::BOOL_VAL);
+    ASSERT(j.getRoot()->get("X")->type == asvJSONValue::NULL_VAL);
+    ASSERT(j.getRoot()->get("PI")->type == asvJSONValue::DOUBLE);
+    // Bare-value grammar: '+' and a leading-dot float type; leading zeros, hex
+    // and the JSON-invalid spellings stay text.
+    ASSERT(j.fromDotenv("N=+5\nD=.5\nZ=007\nH=0x1f\nB={}\n"));
+    ASSERT(j.getRoot()->get("N")->type == asvJSONValue::INT);
+    ASSERT(j.getRoot()->get("D")->type == asvJSONValue::DOUBLE);   // CSV/TOML: STRING
+    ASSERT_EQ(j.getRoot()->get("Z")->getStringView(), std::string_view("007"));
+    ASSERT_EQ(j.getRoot()->get("H")->getStringView(), std::string_view("0x1f"));
+    ASSERT_EQ(j.getRoot()->get("B")->getStringView(), std::string_view("{}"));
+    // '=' and '#' rules.
+    ASSERT(j.fromDotenv("K==v\nH1=#text\nH2= #text\nH3=#\nH4=\"v # x\"\n"));
+    ASSERT_EQ(j.getRoot()->get("K")->getStringView(), std::string_view("=v"));
+    ASSERT_EQ(j.getRoot()->get("H1")->getStringView(), std::string_view("#text"));
+    ASSERT_EQ(j.getRoot()->get("H2")->getStringView(), std::string_view("#text"));
+    ASSERT_EQ(j.getRoot()->get("H3")->getStringView(), std::string_view("#"));
+    ASSERT_EQ(j.getRoot()->get("H4")->getStringView(), std::string_view("v # x"));
+    // Quotes: double-quoted values process escapes (and \xHH for control bytes,
+    // and \' as an input-compat alias); single-quoted values are literal.
+    ASSERT(j.fromDotenv("A=\"a\\tb\"\nB='a\\tb'\nC=\"a\\x01b\"\nD=\"a\\'b\"\nE=\"a\\qb\"\n"));
+    ASSERT_EQ(j.getRoot()->get("A")->getStringView(), std::string_view("a\tb"));
+    ASSERT_EQ(j.getRoot()->get("B")->getStringView(), std::string_view("a\\tb"));
+    ASSERT_EQ(j.getRoot()->get("C")->getStringLen(), size_t(3));      // the raw byte survives
+    ASSERT_EQ(j.getRoot()->get("D")->getStringView(), std::string_view("a'b"));
+    ASSERT_EQ(j.getRoot()->get("E")->getStringView(), std::string_view("a\\qb"));
+    // A raw control byte in a bare VALUE is accepted (keys are strict, values
+    // have an escaping form); the encoder re-emits it as \xHH -> fixed point.
+    ASSERT(j.fromDotenv(std::string("K=a\x01") + "b\n"));
+    ASSERT_EQ(j.getRoot()->get("K")->getStringLen(), size_t(3));
+    std::string e1 = j.toDotenv();
+    asvJSON k;
+    ASSERT(k.fromDotenv(e1));
+    ASSERT(*j.getRoot() == *k.getRoot());
+    ASSERT_EQ(k.toDotenv(), e1);
+    // Key charset: no space, quote, '#', control byte, and no empty key.
+    asvJSON bad;
+    ASSERT(!bad.fromDotenv("A B=1\n"));
+    ASSERT(!bad.fromDotenv("A\"B=1\n"));
+    ASSERT(!bad.fromDotenv("A#B=1\n"));
+    ASSERT(!bad.fromDotenv(std::string("A\x01") + "B=1\n"));
+    ASSERT(!bad.fromDotenv("=v\n"));
+    ASSERT(!bad.fromDotenv("KEY\n"));
+    ASSERT(!bad.fromDotenv("K=\"abc\n"));            // unterminated double quote
+    ASSERT(!bad.fromDotenv(""));                     // "empty input"
+    ASSERT(!bad.fromDotenv("\xEF\xBB\xBF"));         // BOM only
+    ASSERT(bad.getRoot() == nullptr);
+    ASSERT(!bad.isChanged());
+    // Comments, the export prefix, last-wins duplicates, BOM.
+    ASSERT(j.fromDotenv("# c\nexport APP=\"My App\"\nA=1 # note\nA=2\n"));
+    ASSERT(j.getRoot()->get("APP") != nullptr);
+    ASSERT_EQ(j.getRoot()->get("A")->getInt(), int64_t(2));
+    ASSERT(j.fromDotenv("\xEF\xBB\xBF" "A=1\n"));
+    ASSERT(j.fromDotenv("# hello\n"));               // comment-only doc: empty object
+    ASSERT(j.getRoot()->type == asvJSONValue::OBJECT);
+    ASSERT_EQ(j.getRoot()->size(), size_t(0));
+    // DATETIME is the lossless type: bare ISO in, ms + offset back.
+    ASSERT(j.fromDotenv("D=2024-01-01T00:00:00Z\nO=1979-05-27T00:32:00.5-07:00\nS=2024-01-01\n"));
+    ASSERT(j.getRoot()->get("D")->type == asvJSONValue::DATETIME);
+    ASSERT(j.getRoot()->get("O")->type == asvJSONValue::DATETIME);
+    ASSERT_EQ(j.getRoot()->get("O")->datetime_ms, 500);
+    ASSERT_EQ(j.getRoot()->get("O")->tz_offset_min, -420);
+    ASSERT(j.getRoot()->get("S")->type == asvJSONValue::STRING);     // date-only stays text
+    std::string d1 = j.toDotenv();
+    asvJSON m;
+    ASSERT(m.fromDotenv(d1));
+    ASSERT(*j.getRoot() == *m.getRoot());
+    ASSERT_EQ(m.toDotenv(), d1);
+    // The encoder refuses a non-object root (documented).
+    asvJSON arr;
+    ASSERT(arr.parse("[1,2]"));
+    bool threw = false;
+    try { arr.toDotenv(); } catch (const asvJSONError& e) {
+      threw = true;
+      ASSERT_EQ(std::string(e.what()), std::string("dotenv: root must be an object"));
+    }
+    ASSERT(threw);
+  }
+  // ======================= Java Properties =======================
+  {
+    asvJSON j;
+    ASSERT(j.fromJavaProp("name = My App\nport: 8080\nk=1\nfruits apple, banana\n"));
+    ASSERT_EQ(j.getRoot()->get("name")->getStringView(), std::string_view("My App"));
+    ASSERT_EQ(j.getRoot()->get("port")->getInt(), int64_t(8080));
+    ASSERT_EQ(j.getRoot()->get("fruits")->getStringView(), std::string_view("apple, banana"));
+    // Trailing whitespace run is stripped, leading is skipped; '#' mid-value is
+    // data (no inline comments in this format).
+    ASSERT(j.fromJavaProp("k=v   \nurl=http://x:y\nh=a#b\n"));
+    ASSERT_EQ(j.getRoot()->get("k")->getStringView(), std::string_view("v"));
+    ASSERT_EQ(j.getRoot()->get("url")->getStringView(), std::string_view("http://x:y"));
+    ASSERT_EQ(j.getRoot()->get("h")->getStringView(), std::string_view("a#b"));
+    // Continuation and escapes; a malformed \u is kept literally (JDK throws).
+    ASSERT(j.fromJavaProp("k=a\\\n   b\n"));
+    ASSERT_EQ(j.getRoot()->get("k")->getStringView(), std::string_view("ab"));
+    ASSERT(j.fromJavaProp("k=\\u00E9\nb=\\uZZZZ\nc=\\u00\n"));
+    ASSERT_EQ(j.getRoot()->get("b")->getStringView(), std::string_view("uZZZZ"));
+    ASSERT_EQ(j.getRoot()->get("c")->getStringView(), std::string_view("u00"));
+    // An escaped separator stays part of the key; duplicates are last-wins.
+    ASSERT(j.fromJavaProp("k\\=1=v\na=1\na=2\n"));
+    ASSERT(j.getRoot()->get("k=1") != nullptr);
+    ASSERT_EQ(j.getRoot()->get("a")->getInt(), int64_t(2));
+    // Number inference matches dotenv's lenient family ('+' and '.5' type).
+    ASSERT(j.fromJavaProp("n=+5\nd=+3.14\nz=007\nq=.5\n"));
+    ASSERT(j.getRoot()->get("n")->type == asvJSONValue::INT);
+    ASSERT(j.getRoot()->get("d")->type == asvJSONValue::DOUBLE);
+    ASSERT_EQ(j.getRoot()->get("z")->getStringView(), std::string_view("007"));
+    ASSERT(j.getRoot()->get("q")->type == asvJSONValue::DOUBLE);
+    // NaN/inf spellings: strtod reads them case-insensitively (the writer always
+    // emits the lowercase token). Compared with the knob on both ends.
+    asvJSON n;
+    n.allowNaNInfinity = true;
+    ASSERT(n.fromJavaProp("a=nan\nb=NaN\nc=-inf\n"));
+    ASSERT(n.getRoot()->get("a")->type == asvJSONValue::DOUBLE);
+    ASSERT(n.getRoot()->get("b")->type == asvJSONValue::DOUBLE);
+    ASSERT(n.getRoot()->get("c")->type == asvJSONValue::DOUBLE);
+    ASSERT(std::isnan(n.getRoot()->get("a")->getDouble()));
+    std::string p1 = n.toJavaProp();
+    asvJSON n2;
+    n2.allowNaNInfinity = true;
+    ASSERT(n2.fromJavaProp(p1));
+    ASSERT_EQ(n2.toJavaProp(), p1);
+    // Keys: empty rejected on both sides; a raw control byte is accepted here
+    // (dotenv rejects it) and re-emits as the \uXXXX escape.
+    asvJSON bad;
+    ASSERT(!bad.fromJavaProp("=v\n"));
+    ASSERT(bad.getLastError() == "javaprop: empty key");
+    ASSERT(j.fromJavaProp(std::string("a\x01") + "b=1\n"));
+    ASSERT_EQ(j.getRoot()->get(std::string("a\x01") + "b")->getInt(), int64_t(1));
+    // An empty document is legal here (asymmetric with dotenv's "empty input"),
+    // and the encoder requires an OBJECT root like dotenv does.
+    asvJSON e;
+    ASSERT(e.fromJavaProp(""));
+    ASSERT(e.getRoot()->type == asvJSONValue::OBJECT);
+    ASSERT(e.fromJavaProp("\n\n"));
+    asvJSON arr;
+    ASSERT(arr.parse("[{\"a\":1}]"));
+    bool threw = false;
+    try { arr.toJavaProp(); } catch (const asvJSONError& ex) {
+      threw = true;
+      ASSERT_EQ(std::string(ex.what()), std::string("javaprop: root must be an object"));
+    }
+    ASSERT(threw);
+  }
+  // ========================= JSON Lines ==========================
+  {
+    asvJSON j;
+    ASSERT(j.fromJSONLines("{\"a\":1}\n{\"a\":2}\n"));
+    ASSERT(j.getRoot()->type == asvJSONValue::ARRAY);
+    ASSERT_EQ(j.getRoot()->size(), size_t(2));
+    ASSERT(j.fromJSONLines("1\n\"x\"\ntrue\nnull\n[1,2]\n"));
+    ASSERT_EQ(j.getRoot()->size(), size_t(5));
+    // One line -> still an ARRAY root; an object root therefore drifts on
+    // encode -> decode (documented).
+    ASSERT(j.fromJSONLines("{\"a\":1}"));
+    ASSERT(j.getRoot()->type == asvJSONValue::ARRAY);
+    asvJSON src;
+    ASSERT(src.parse("{\"a\":1}"));
+    asvJSON back;
+    ASSERT(back.fromJSONLines(src.toJSONLines()));
+    ASSERT(back.getRoot()->type == asvJSONValue::ARRAY);
+    ASSERT_EQ(back.toJSONLines(), back.toJSONLines());
+    // Empty input is an EMPTY ARRAY (the deliberate inconsistency with the other
+    // flat formats, documented); blank lines skipped; trailing ws trimmed.
+    asvJSON e;
+    ASSERT(e.fromJSONLines(""));
+    ASSERT(e.getRoot()->type == asvJSONValue::ARRAY);
+    ASSERT_EQ(e.getRoot()->size(), size_t(0));
+    ASSERT(j.fromJSONLines("{\"a\":1}\n\n{\"b\":2}\n"));
+    ASSERT_EQ(j.getRoot()->size(), size_t(2));
+    ASSERT(j.fromJSONLines("{\"a\":1}   \n"));
+    ASSERT(j.fromJSONLines("{\"a\":1}\r\n{\"b\":2}\r\n"));
+    ASSERT(j.fromJSONLines("\xEF\xBB\xBF" "{\"a\":1}\n"));
+    // An invalid line aborts the whole parse and names the line + a prefix.
+    asvJSON bad;
+    ASSERT(!bad.fromJSONLines("1\n{bad}\n"));
+    ASSERT(bad.getLastError().rfind("JSON Lines: invalid JSON at line 2", 0) == 0);
+    ASSERT(bad.getRoot() == nullptr);
+    ASSERT(!bad.fromJSONLines("{\"a\":"));
+    ASSERT(!bad.fromJSONLines("foo\n"));
+    ASSERT(!bad.fromJSONLines("1 2\n"));
+    // NaN/Infinity need the knob on BOTH sides.
+    asvJSON strict;
+    ASSERT(!strict.fromJSONLines("NaN\n"));
+    asvJSON per;
+    per.allowNaNInfinity = true;
+    ASSERT(per.fromJSONLines("Infinity\n-Infinity\n"));
+    std::string l1 = per.toJSONLines();
+    asvJSON per2;
+    per2.allowNaNInfinity = true;
+    ASSERT(per2.fromJSONLines(l1));
+    ASSERT_EQ(per2.toJSONLines(), l1);
+  }
+}
+
 TEST(testDotenvGrowthGuards) {
   // The 32 MB input budget fits millions of 4-byte `a=1\n` lines, so the
   // decoder needs the same checkObjectSize cap every other direct-tree from*
@@ -44543,6 +44747,7 @@ RUN(testCppReviewFixes);
 	RUN(testJavaPropRoundTrip);
 	RUN(testJavaPropFromAny);
 	RUN(testJavaPropReviewFixes);
+	RUN(testFlatFormatsFeatureMatrix);
 	RUN(testFromPlist);
 	RUN(testToPlist);
 	RUN(testPlistRoundTrip);
