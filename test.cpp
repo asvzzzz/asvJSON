@@ -13842,6 +13842,127 @@ TEST(testSexprHeuristicTable) {
   }
 }
 
+TEST(testGoonFeatureMatrix) {
+  // Wave 105 axis 6 (probe sw115): the GOON feature set walked against the
+  // module header. The code was clean; this pins the verified rule set.
+  {
+    asvJSON j;
+    // Literals and bare JSON literals agree.
+    ASSERT(j.fromGOON("a: T\nb: F\nc: _\nd: ~\ne: true\nf: null"));
+    ASSERT(j.getRoot()->get("a")->type == asvJSONValue::BOOL_VAL);
+    ASSERT(j.getRoot()->get("c")->type == asvJSONValue::NULL_VAL);
+    ASSERT(j.getRoot()->get("d")->type == asvJSONValue::STRING);
+    ASSERT_EQ(j.getRoot()->get("d")->getStringLen(), size_t(0));
+    ASSERT(j.getRoot()->get("e")->type == asvJSONValue::BOOL_VAL);
+    // '+' is not a number prefix (hand-written "+5" is a STRING); exponent
+    // signs are fine.
+    ASSERT(j.fromGOON("p: +5\nq: 1e+5\nn: -5"));
+    ASSERT(j.getRoot()->get("p")->type == asvJSONValue::STRING);
+    ASSERT(j.getRoot()->get("q")->type == asvJSONValue::DOUBLE);
+    ASSERT(j.getRoot()->get("n")->type == asvJSONValue::INT);
+    // Single quotes are NOT quotes: the value keeps its apostrophes verbatim.
+    ASSERT(j.fromGOON("a: 'x y'"));
+    ASSERT_EQ(j.getRoot()->get("a")->getStringView(), std::string_view("'x y'"));
+    // There is NO comment syntax on either side: '#' is ordinary data.
+    asvJSON bad;
+    ASSERT(!bad.fromGOON("# c\na: 1"));         // "# c" is the root scalar
+    ASSERT(j.fromGOON("a: 1 # note"));
+    ASSERT(j.getRoot()->get("a")->type == asvJSONValue::STRING);
+    // Lists: bare []:, inline k[N]: with the declared-count check, and the
+    // key[]: + indented '-' form the encoder itself writes.
+    ASSERT(j.fromGOON("[]:\n- 1\n- 2"));
+    ASSERT(j.fromGOON("k[2]: a,b"));
+    ASSERT(!bad.fromGOON("k[2]: a,b,c"));       // declared length enforced
+    ASSERT(j.fromGOON("k[]:\n  - a\n  - b"));
+    // A carried "- a: 1" is a plain scalar cell, NOT an object item: the text
+    // survives as the STRING "a: 1" (the encoder writes the block form and
+    // re-reads it unchanged).
+    ASSERT(j.fromGOON("- a: 1"));
+    ASSERT(j.getRoot()->type == asvJSONValue::ARRAY);
+    ASSERT(j.getRoot()->get((size_t)0)->type == asvJSONValue::STRING);
+  }
+  {
+    // Tabular: declared length, per-row cell count, RLE rows, caret.
+    asvJSON j;
+    ASSERT(j.fromGOON("t[2]{a,b}:\n1,2\n3,4"));
+    ASSERT_EQ(j.getRoot()->get("t")->size(), size_t(2));
+    ASSERT(j.fromGOON("t[2]{a,b}:\n1,2\n3"));       // short row pads null
+    ASSERT(j.getRoot()->get("t")->get((size_t)1)->get("b")->type == asvJSONValue::NULL_VAL);
+    asvJSON bad;
+    ASSERT(!bad.fromGOON("t[3]{a}:\n1"));           // length mismatch
+    ASSERT(!bad.fromGOON("t[1]{a,b}:\n1,2,3"));     // extra cells in a row
+    ASSERT(j.fromGOON("t[3]{a,b}:\n1,2*3"));        // row RLE
+    ASSERT_EQ(j.getRoot()->get("t")->size(), size_t(3));
+    ASSERT(!bad.fromGOON("t[4]{a,b}:\n1,2*3"));
+    ASSERT(!bad.fromGOON("t[2]{a}:\n1*10001"));     // MAX_REPEAT_COUNT
+    ASSERT(j.fromGOON("t[2]{a,b}:\n1,x\n^,y"));     // caret = previous cell
+    ASSERT(j.getRoot()->get("t")->get((size_t)1)->get("a")->getInt() == 1);
+    ASSERT(!bad.fromGOON("t[1]{a}:\n^"));           // caret with no previous
+    // A depth-aware split keeps a balanced marker cell intact.
+    ASSERT(j.fromGOON("t[1]{a}:\n{\"$customTag\":{\"name\":\"x\",\"value\":42}}"));
+    ASSERT(j.getRoot()->get("t")->get((size_t)0)->get("a")->type == asvJSONValue::CUSTOM_TAG);
+    // A quoted field name may contain '}': the field list is closed
+    // quote-aware (testGoonQuotedFieldBrace pins the header; this pins the row).
+    ASSERT(j.fromGOON("t[1]{\"a}b\"}:\n5"));
+    ASSERT(j.getRoot()->get("t")->get((size_t)0)->get("a}b")->getInt() == 5);
+  }
+  {
+    // Dict refs: a $N resolves to the dict TEXT and stays a STRING.
+    asvJSON j;
+    ASSERT(j.fromGOON("$: $1=\"value\"\nk: $1"));
+    ASSERT(j.getRoot()->get("k")->type == asvJSONValue::STRING);
+    ASSERT(j.fromGOON("$: $0=42\nk: $0"));
+    ASSERT(j.getRoot()->get("k")->type == asvJSONValue::STRING);  // never INT
+    asvJSON bad;
+    ASSERT(!bad.fromGOON("k: $7"));                               // out of bounds
+    // Markers: binary/extension/ts/oid/regex; an undecodable payload never
+    // fabricates a typed value.
+    ASSERT(j.fromGOON("b: __BASE64__aGVsbG8=\nz: __BASE64__\nt: __TS__1700000000"));
+    ASSERT(j.getRoot()->get("b")->type == asvJSONValue::BINARY);
+    ASSERT(j.getRoot()->get("z")->type == asvJSONValue::BINARY);
+    ASSERT_EQ(j.getRoot()->get("z")->getStringLen(), size_t(0));
+    ASSERT(j.getRoot()->get("t")->type == asvJSONValue::TIMESTAMP);
+    ASSERT(j.fromGOON("o: __OID__0123456789abcdef01234567"));
+    ASSERT(j.getRoot()->get("o")->type == asvJSONValue::OBJECTID);
+    ASSERT(j.fromGOON("o: __OID__abc"));   // short payload -> plain $oid OBJECT
+    ASSERT(j.getRoot()->get("o")->type == asvJSONValue::OBJECT);
+    asvJSON bad2;
+    ASSERT(!bad2.fromGOON("e: __EXT__7_!!!"));  // invalid base64 is named
+    // Unterminated flow token in a value is a plain STRING; a complete
+    // single-line flow is parsed as JSON (strict: GOON literals are NOT flow).
+    ASSERT(j.fromGOON("a: [1"));
+    ASSERT(j.getRoot()->get("a")->type == asvJSONValue::STRING);
+    ASSERT(j.fromGOON("a: [1,2]"));
+    ASSERT(j.getRoot()->get("a")->type == asvJSONValue::ARRAY);
+    asvJSON bad3;
+    ASSERT(!bad3.fromGOON("a: {b: T}"));   // 'T' is not valid inside flow
+    // Encoder direction: option matrix and the fixed point (measured by the
+    // probe; the tree must survive and the second encoding must repeat).
+    struct Enc { const char* json; int mode; };
+    const Enc enc[] = {
+      { "{\"rows\":[{\"a\":1,\"b\":2},{\"a\":3,\"b\":4}]}", 1 },   // Compact keeps the table
+      { "{\"rows\":[{\"a\":1},{\"a\":2},{\"a\":3},{\"a\":4},{\"a\":5},{\"a\":6}]}", 0 }, // LLM caps at 5
+      { "{\"rows\":[{\"r\":\"__REGEX__a,b|c\"}]}", 1 },             // depth-0 comma cell
+      { "{\"a\":\"[1,2]\"}", 1 },                                   // flow-shaped STRING quoted
+      { "{\"a\":{\"\":{\"x\":1}}}", 1 },                            // nested EMPTY key
+      { "{\"b\":{\"$binary\":{\"base64\":\"aGk=\",\"subType\":\"00\"}}}", 1 },
+    };
+    for (const auto& e : enc) {
+      asvJSON src;
+      ASSERT(src.parse(std::string(e.json)));
+      GoonWriteOptions o;
+      o.mode = (GoonWriteOptions::Mode)e.mode;
+      std::string o1 = src.toGOON(o);
+      asvJSON b1;
+      ASSERT(b1.fromGOON(o1));
+      std::string o2 = b1.toGOON(o);
+      asvJSON b2;
+      ASSERT(b2.fromGOON(o2));
+      ASSERT_EQ(o2, o1);                       // byte fixed point from round 1
+    }
+  }
+}
+
 TEST(testGoonTabularHeaderConsistency) {
   // The [N] in a GOON header is enforced (TOON parity, probe sw81): the old
   // decoder ignored it, so a table could claim any length, and a row with
@@ -44799,6 +44920,7 @@ RUN(testDiffSpecialTypeTransport);
 RUN(testLineEndingPolicy);
 RUN(testProtobufTextRootGuards);
 RUN(testSexprHeuristicTable);
+RUN(testGoonFeatureMatrix);
 RUN(testGoonTabularHeaderConsistency);
 RUN(testGOONExtras);
 RUN(testGOONSpecialValues);

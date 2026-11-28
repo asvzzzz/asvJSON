@@ -93,8 +93,9 @@ struct GoonWriteOptions {
 	// NOTE: per-node comment metadata (asvJSONValue::comments) is NOT
 	// emitted by ANY mode - the GOON writer has no comment support (the
 	// old "LLM: including all comments" wording described unimplemented
-	// behavior and was corrected). GOON '#' comments are a decoder-side
-	// construct only.
+	// behavior and was corrected). GOON has no comment syntax at all:
+	// '#' is ordinary data on BOTH sides (probe sw115; the old "decoder-side
+	// construct only" wording was equally wrong).
 	Mode mode = Mode::LLM;
 	int indentWidth = 2;     // spaces per indentation level
 	bool alwaysQuoteStrings = false; // quote every string scalar

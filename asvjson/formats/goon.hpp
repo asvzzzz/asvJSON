@@ -27,6 +27,14 @@
 // "+5" / "+Infinity" / "+NaN" are plain STRINGS (the encoder quotes such
 // strings too). A sign inside an exponent ("1e+5") is accepted.
 //
+// List item forms (pinned by wave 105): the ENCODER writes an object item as
+// a bare '-' line with the members indented deeper ("[]:\n-\n  a: 1"), and the
+// decoder accepts that form. A CARRIED "key: value" on the dash line itself
+// ("- a: 1") is NOT an object item here - the whole "a: 1" is a plain scalar
+// cell, so the item decodes as the STRING "a: 1". The text survives and
+// re-encodes stably (the encoder never produces the carried form), so this is
+// a documented leniency for hand-written input, not corruption.
+//
 // Prototype keys: the spec asks implementations to reject the keys
 // __proto__ / constructor / prototype, which guards against prototype-chain
 // pollution in JavaScript hosts. That class of bug cannot occur here -- keys
@@ -37,10 +45,16 @@
 // (except when explicitly quoted) - the encoder never emits escaped bare
 // identifiers so this is a robustness-only gap for external input.  Column
 // sorting (`autoSort`) runs unconditionally in Compact mode; Balanced/LLM
-// preserve insertion order (already lost by unordered_map).  Per-node
-// comment metadata is NOT emitted by any GoonWriteOptions::Mode - the GOON
-// writer has no comment support; '#' comments are a decoder-side construct
-// only (see also the corrected GoonWriteOptions documentation).
+// preserve insertion order (already lost by unordered_map).  GOON has NO
+// comment syntax on EITHER side (probe sw115, wave 105): there is no comment
+// handling in the writer OR the reader - a '#' line or a trailing "# note"
+// is ordinary data (the bare "# c" alone even decodes as the root STRING
+// "# c", and "a: 1 # note" is the STRING "1 # note"). The encoder quotes
+// strings that START with '#' (goonNeedsQuotes) purely so its own output can
+// never be mistaken for a comment by an external consumer; the library itself
+// never treats '#' specially (the old "decoder-side construct" wording was
+// wrong and produced false expectations - see also the corrected
+// GoonWriteOptions documentation).
 //
 // Tabular row cells: the flat `cell1,cell2` row syntax has no escape, so the
 // decoder splits rows with a quote- AND brace-aware scan (commas inside a
@@ -77,6 +91,19 @@
 // (`__REGEX__a:b`), which used to split into {"__REGEX__a":"b"} and lose the
 // type. A block header (`[N]{...}:`, `[]:`, `key: value`) still wins over these
 // shortcuts.
+//
+// Dictionary references (probe sw115, wave 105): a bare `$N` resolves to the
+// dict entry's TEXT as a STRING, always re-quoted - `k: $0` never re-types as
+// a number/bool/marker even when the stored text looks like one ($0=42 makes
+// k the STRING "42", not INT 42). This is deliberate (expandCell): the ref is
+// a text alias, not a JSON splice. An out-of-range `$N` is a named decode
+// error.
+//
+// Bracket-shaped values: an unterminated flow token in value position is an
+// ordinary STRING (`a: [1` -> "[1"), matching the decoder's balanced-flow rule
+// (only a COMPLETE single-line `[...]`/`{...}` is flow). The encoder quotes any
+// string starting with '[' or '{' ("goonNeedsQuotes"), so its own output never
+// re-types: enc/dec/enc is byte-stable on both shapes.
 
 #include "../core.hpp"
 
