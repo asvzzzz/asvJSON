@@ -5866,6 +5866,100 @@ TEST(testToXML) {
 	}
 }
 
+TEST(testXMLFeatureMatrix) {
+  // Wave 106 axis 3 (probe sw118): hostile well-formedness through fromXML.
+  // Two REAL fixes pinned here: (a) the decoder charged +2 depth per element
+  // level (halving the documented 47-level cap and making toXML() of a
+  // 25..47-deep tree a document fromXML() rejected); (b) a PI in the prologue
+  // ("empty element name") while PIs inside content were skipped.
+  {
+    asvJSON j;
+    // Prologue PIs are legal Misc and must be skipped like in content.
+    ASSERT(j.fromXML("<?xml version=\"1.0\"?><?php x?><a>1</a>"));
+    ASSERT(j.fromXML("<?a?><?b?><a>1</a>"));
+    asvJSON bad;
+    ASSERT(!bad.fromXML("<?a unclosed<b>1</b>"));   // named reject
+    // Strict WFC rejects: duplicate attribute, a bare '<' in content, a
+    // valueless attribute.
+    ASSERT(!bad.fromXML("<a x=\"1\" x=\"2\">t</a>"));
+    ASSERT(bad.getLastError().find("duplicate attribute") != std::string::npos);
+    ASSERT(!bad.fromXML("<a>x < y</a>"));
+    ASSERT(!bad.fromXML("<a x>t</a>"));
+    // Lenient, pinned: '--' inside a comment, a bare '&', an unknown or
+    // semicolon-less entity pass through as text.
+    ASSERT(j.fromXML("<a><!-- x -- y --><b>1</b></a>"));
+    ASSERT(j.fromXML("<a>A & B</a>"));
+    ASSERT(j.getRoot()->get("a")->getStringView() == std::string_view("A & B"));
+    ASSERT(j.fromXML("<a>&foo;</a>"));
+    ASSERT_EQ(j.getRoot()->get("a")->getStringView(), std::string_view("&foo;"));
+    ASSERT(j.fromXML("<a>&amp</a>"));
+    ASSERT_EQ(j.getRoot()->get("a")->getStringView(), std::string_view("&amp"));
+    // Character references: dec/hex, &#13; stays a literal CR (no line-end
+    // normalization of a reference - per spec), surrogates/oversize -> U+FFFD,
+    // &#0; yields a NUL the ENCODER then refuses by name (wave 87 contract).
+    ASSERT(j.fromXML("<a>&#65;&#x41;</a>"));
+    ASSERT_EQ(j.getRoot()->get("a")->getStringView(), std::string_view("AA"));
+    ASSERT(j.fromXML("<a x=\"&#13;&#10;\">t</a>"));
+    ASSERT_EQ(j.getRoot()->get("a")->get("@x")->getStringView(), std::string_view("\r\n"));
+    ASSERT(j.fromXML("<a>&#xD800;</a>"));
+    ASSERT_EQ(j.getRoot()->get("a")->getStringLen(), size_t(0));   // dropped (legacy, now documented)
+    asvJSON nul;
+    ASSERT(nul.fromXML("<a>&#0;</a>"));
+    bool threw = false;
+    try { nul.toXML(); } catch (const asvJSONError& e) {
+      threw = true;
+      ASSERT(std::string(e.what()).find("U+0000") != std::string::npos);
+    }
+    ASSERT(threw);
+    // CDATA: the concatenation trick yields the bracket as data; CDATA in an
+    // attribute VALUE is literal text (it is content markup, not attr syntax).
+    ASSERT(j.fromXML("<a><![CDATA[p]]]]><![CDATA[q]]></a>"));
+    ASSERT_EQ(j.getRoot()->get("a")->getStringView(), std::string_view("p]]q"));
+    ASSERT(j.fromXML("<a x=\"<![CDATA[y]]]\">t</a>"));
+    ASSERT_EQ(j.getRoot()->get("a")->get("@x")->getStringView(), std::string_view("<![CDATA[y]]]"));
+    // Line endings are NOT normalized: CRLF stays CRLF data (documented
+    // narrowing vs XML 1.0 s2.11; byte-stable through this library).
+    ASSERT(j.fromXML("<a>x\r\ny</a>"));
+    ASSERT_EQ(j.getRoot()->get("a")->getStringView(), std::string_view("x\r\ny"));
+    // Multiple top-level elements: the documented extension, merged; a
+    // repeated name last-wins REPLACES the whole value (not a member merge).
+    ASSERT(j.fromXML("<a>1</a>\n<b>2</b>"));
+    ASSERT(j.fromXML("<a><k>1</k></a><a><k>2</k></a>"));
+    ASSERT_EQ(j.getRoot()->get("a")->get("k")->getInt(), int64_t(2));
+  }
+  {
+    // Element-depth boundary (THE FIX): exactly 47 element levels parse, the
+    // 48th is the named reject; enc/dec self-consistency across the cap.
+    auto chain = [](int n) {
+      std::string s;
+      for (int i = 0; i < n; ++i) s += "<a>";
+      s += "1";
+      for (int i = 0; i < n; ++i) s += "</a>";
+      return s;
+    };
+    asvJSON j;
+    ASSERT(j.fromXML(chain(47)));                      // documented 47
+    asvJSON bad;
+    ASSERT(!bad.fromXML(chain(48)));
+    ASSERT_EQ(bad.getLastError(), std::string("XML nesting too deep"));
+    // A programmatic 47-object chain must encode AND re-parse (the encoder
+    // cap and the decoder cap must not diverge - wave 53 rule).
+    std::unique_ptr<asvJSONValue> cur = asvJSONValue::makeInt(1);
+    for (int k = 0; k < 47 && cur; ++k) {
+      auto o = asvJSONValue::makeObject();
+      o->obj->emplace("a", std::move(cur));
+      cur = std::move(o);
+    }
+    asvJSON deep;
+    deep.setRoot(std::move(cur));
+    std::string e = deep.toXML();
+    asvJSON back;
+    ASSERT(back.fromXML(e));
+    ASSERT(*deep.getRoot() == *back.getRoot());
+    ASSERT_EQ(back.toXML(), e);
+  }
+}
+
 TEST(testFromXML) {
 	// Empty self-closing root
 	{
@@ -45132,6 +45226,7 @@ RUN(testCBORFloat16);
 	std::cout << "\n--- XML Serialization Tests ---\n";
 	RUN(testToXML);
 	RUN(testFromXML);
+	RUN(testXMLFeatureMatrix);
 	RUN(testFromXMLIntOverflow);
 	RUN(testXMLStringRoundTrip);
 	RUN(testXMLArrayStringRoundTrip);

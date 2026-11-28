@@ -86,6 +86,14 @@
 //     as ordinary characters (malformed input is tolerated, never hangs).
 //   - xmlns declarations are element-scoped: a prefix bound inside one element
 //     never leaks to earlier or later siblings.
+//   - Character references: decimal and hex forms decode; a reference naming a
+//     SURROGATE (uD800..uDFFF) or a codepoint above U+10FFFF is silently DROPPED
+//     (not replaced with U+FFFD) - XML forbids naming them at all, and the
+//     legacy reader loses no data an XML-legal document could carry (wave 106
+//     probe sw118 pinned the actual behavior; the wave-87 note about a
+//     "replacement character" described the JSON \uD800 path, not this one).
+//     A malformed numeric reference (&#xG;, &#;) and an unknown or
+//     semicolon-less named entity (&foo, &ampx) pass through as literal text.
 //   - Multiple root elements (invalid XML, tolerated as an extension) merge
 //     last-wins into one object.
 //   - CDATA sections and mixed-content text are always character data: their
@@ -1111,9 +1119,18 @@ inline std::unique_ptr<asvJSONValue> xmlParseElement(std::string_view s, size_t&
 	if (pos < s.size() && s[pos] == '>') pos++;
 	else throw asvJSONError("expected '>'");
 
-	// Parse children and text content
+	// Parse children and text content. The segments scanner charges ONE depth
+	// level per nested element (it calls xmlParseElement with depth + 1 itself),
+	// so the element's own frame must be passed UNincremented. Passing depth+1
+	// here double-charged every level: the guard `depth >= MAX-1` fired at 24
+	// element levels instead of the 47 this header and the encoder promise, and
+	// toXML() of a 25..47-deep programmatic tree emitted a document fromXML()
+	// then rejected ("XML nesting too deep") - the encoder emitting past the
+	// decoder's cap (wave 53 class). Probe sw118, pinned by
+	// testXMLFeatureMatrix (47 levels parse, 48 named reject, enc/dec
+	// self-consistency at 47).
 	std::vector<XmlSegment> segments;
-	xmlParseChildrenSegments(s, pos, segments, depth + 1, nsScope, collapseSameNamed);
+	xmlParseChildrenSegments(s, pos, segments, depth, nsScope, collapseSameNamed);
 
 	// Closing tag
 	xmlSkipSpaces(s, pos);
@@ -1480,7 +1497,11 @@ inline std::unique_ptr<asvJSONValue> xmlParseDocument(std::string_view input, bo
 		pos = end + 2;
 	}
 
-	// Skip comments and DOCTYPE before root element
+	// Skip comments, processing instructions and DOCTYPE before root element.
+	// XML 1.0 Misc = Comment | PI | S: the content scanner already skips PIs
+	// inside the tree, so a prologue PI (<?php ...?> after the <?xml?> decl)
+	// used to hit xmlParseElement, whose name scan read the '?' as an empty
+	// element name ("empty element name") and rejected a spec-legal document.
 	auto skipProlog = [&]() -> bool {
 		while (pos < input.size()) {
 			xmlSkipSpaces(input, pos);
@@ -1488,6 +1509,12 @@ inline std::unique_ptr<asvJSONValue> xmlParseDocument(std::string_view input, bo
 				size_t end = input.find("-->", pos + 4);
 				if (end == std::string_view::npos) throw asvJSONError("unclosed comment");
 				pos = end + 3;
+				continue;
+			}
+			if (pos + 2 < input.size() && input[pos] == '<' && input[pos + 1] == '?') {
+				size_t end = input.find("?>", pos + 2);
+				if (end == std::string_view::npos) throw asvJSONError("unclosed processing instruction");
+				pos = end + 2;
 				continue;
 			}
 			if (pos + 9 < input.size() && input.substr(pos, 9) == "<!DOCTYPE") {
