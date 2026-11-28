@@ -30586,6 +30586,178 @@ TEST(testPlistFromAny) {
   }
 }
 
+TEST(testPlistXmlSvgFeatureMatrix) {
+  // Wave 105 axis 6 (probe sw114): plist / XML / SVG walked rule-by-rule against
+  // their own headers. The code was clean; this pins the verified behaviors.
+  // ============================== plist ==============================
+  {
+    asvJSON j;
+    // Declaration, DOCTYPE, version attribute all accepted; value types map.
+    ASSERT(j.fromPlist("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                       "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+                       "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+                       "<plist version=\"1.0\"><dict><key>a</key><integer>1</integer>"
+                       "<key>t</key><true/><key>f</key><false/></dict></plist>"));
+    ASSERT_EQ(j.getRoot()->get("a")->getInt(), int64_t(1));
+    // A bare value (no <plist> wrapper) is the documented fallback.
+    ASSERT(j.fromPlist("<string>hi</string>"));
+    ASSERT(j.getRoot()->type == asvJSONValue::STRING);
+    // Empty STRING and NULL share ONE spelling: <string/> == <string></string>.
+    ASSERT(j.fromPlist("<plist><dict><key>a</key><string/><key>b</key><string></string></dict></plist>"));
+    ASSERT(j.getRoot()->get("a")->type == asvJSONValue::STRING);
+    ASSERT_EQ(j.getRoot()->get("b")->getStringLen(), size_t(0));
+    // <real> goes through strtod: C99 hex float decodes (documented leniency).
+    ASSERT(j.fromPlist("<plist><dict><key>h</key><real>0x10</real></dict></plist>"));
+    ASSERT(j.getRoot()->get("h")->type == asvJSONValue::DOUBLE);
+    ASSERT_EQ(j.getRoot()->get("h")->getDouble(), 16.0);
+    // A DATETIME keeps its stored tz offset (the fmtDateTimeVal/tryParseDateTime
+    // pair pinned per-format); an invalid calendar date is a NAMED reject, and
+    // the literal <date>null</date> never types (it is not a valid date token).
+    ASSERT(j.fromPlist("<plist><dict><key>d</key><date>1979-05-27T00:32:00.5-07:00</date></dict></plist>"));
+    ASSERT(j.getRoot()->get("d")->type == asvJSONValue::DATETIME);
+    ASSERT_EQ(j.getRoot()->get("d")->tz_offset_min, -420);
+    asvJSON bad;
+    ASSERT(!bad.fromPlist("<plist><dict><key>d</key><date>2024-13-45T00:00:00Z</date></dict></plist>"));
+    ASSERT(!bad.fromPlist("<plist><dict><key>d</key><date>null</date></dict></plist>"));
+    // <data> tolerates missing/stray '=' padding, but a single leftover
+    // significant character is genuinely ambiguous -> rejected.
+    ASSERT(j.fromPlist("<plist><dict><key>b</key><data>aGVsbG8</data></dict></plist>"));
+    ASSERT(j.getRoot()->get("b")->type == asvJSONValue::BINARY);
+    ASSERT(!bad.fromPlist("<plist><dict><key>b</key><data>abcde</data></dict></plist>"));
+    // CDATA: raw content, entities inside stay literal, the section ends at the
+    // FIRST "]]>" (so "]]]>" leaves one ']' in the content).
+    ASSERT(j.fromPlist("<plist><dict><key>s</key><string><![CDATA[</string>]]></string></dict></plist>"));
+    ASSERT_EQ(j.getRoot()->get("s")->getStringView(), std::string_view("</string>"));
+    ASSERT(j.fromPlist("<plist><dict><key>s</key><string><![CDATA[a&amp;b]]></string></dict></plist>"));
+    ASSERT_EQ(j.getRoot()->get("s")->getStringView(), std::string_view("a&amp;b"));
+    // Tag attributes are accepted and ignored; a '>' inside an attribute VALUE
+    // does not end the tag (quote-aware scan); an unterminated quote is named.
+    ASSERT(j.fromPlist("<plist a=\"x>y\"><dict><key>k</key><integer>1</integer></dict></plist>"));
+    ASSERT(!bad.fromPlist("<plist a=\"x><dict></dict></plist>"));
+    // <true>x</true> strictness, garbage after the document, missing <key>.
+    ASSERT(!bad.fromPlist("<plist><dict><key>b</key><true>x</true></dict></plist>"));
+    ASSERT(!bad.fromPlist("<plist><dict/></plist>trailing"));
+    ASSERT(!bad.fromPlist("<plist><dict><string>1</string></dict></plist>"));
+    // The documented nested-tag leniency: a tag inside text content stays
+    // literal; the FIRST matching close ends the element.
+    ASSERT(j.fromPlist("<plist><dict><key>s</key><string>a<string>b</string></dict></plist>"));
+    ASSERT_EQ(j.getRoot()->get("s")->getStringView(), std::string_view("a<string>b"));
+    // non-standard nan/inf reals parse unconditionally (header).
+    ASSERT(j.fromPlist("<plist><dict><key>a</key><real>nan</real><key>b</key><real>-inf</real></dict></plist>"));
+    ASSERT(j.getRoot()->get("a")->type == asvJSONValue::DOUBLE);
+    ASSERT(std::isnan(j.getRoot()->get("a")->getDouble()));
+    ASSERT(std::isinf(j.getRoot()->get("b")->getDouble()));
+    // Degradations of special types (header list): CUSTOM_TAG keeps its PAYLOAD.
+    asvJSON src;
+    ASSERT(src.parse("{\"c\":{\"$customTag\":{\"name\":\"u\",\"value\":5}}}"));
+    std::string p1 = src.toPlist();
+    asvJSON back;
+    ASSERT(back.fromPlist(p1));
+    ASSERT(back.getRoot()->get("c")->type == asvJSONValue::INT);
+    ASSERT_EQ(back.toPlist(), p1);                    // fixed point
+    ASSERT(src.parse("{\"a\":null}"));
+    back = asvJSON();
+    ASSERT(back.fromPlist(src.toPlist()));
+    ASSERT(back.getRoot()->get("a")->type == asvJSONValue::STRING);   // null -> ""
+  }
+  // =============================== XML ===============================
+  {
+    asvJSON j;
+    // Attributes decode as STRING; a bare numeric key holds the typed value.
+    ASSERT(j.fromXML("<e a=\"1\" b=\"x\"></e>"));
+    ASSERT(j.getRoot()->get("e")->get("@a")->type == asvJSONValue::STRING);
+    ASSERT(j.fromXML("<e>42</e>"));
+    ASSERT(j.getRoot()->get("e")->type == asvJSONValue::INT);
+    // Collapse rule: >=2 same-named children fold to an array, ONE stays an
+    // object (the asv:arr marker is what pins a single-element array).
+    ASSERT(j.fromXML("<bin><item>1</item><item>2</item></bin>"));
+    ASSERT(j.getRoot()->get("bin")->type == asvJSONValue::ARRAY);
+    ASSERT(j.fromXML("<bin><item>1</item></bin>"));
+    ASSERT(j.getRoot()->get("bin")->type == asvJSONValue::OBJECT);
+    ASSERT(j.fromXML("<x asv:arr=\"1\"/>"));
+    ASSERT(j.getRoot()->get("x")->type == asvJSONValue::ARRAY);
+    ASSERT_EQ(j.getRoot()->get("x")->size(), size_t(0));
+    // xsi:nil -> null, sibling attributes dropped; xmlns prefix kept as a key.
+    ASSERT(j.fromXML("<e xsi:nil=\"true\" other=\"dropped\">junk</e>"));
+    ASSERT(j.getRoot()->get("e")->type == asvJSONValue::NULL_VAL);
+    ASSERT(j.fromXML("<a xmlns:p=\"urn:x\"><p:b>1</p:b></a>"));
+    ASSERT(j.getRoot()->get("a")->get("@xmlns:p") != nullptr);
+    ASSERT(j.getRoot()->get("a")->get("p:b") != nullptr);
+    // The section ends at the FIRST "]]>" (XML 1.0 s2.7): "a<b]]]>" carries
+    // "a<b]", and the text stays a STRING (never re-typed).
+    ASSERT(j.fromXML("<e><![CDATA[a<b]]]></e>"));
+    ASSERT_EQ(j.getRoot()->get("e")->getStringView(), std::string_view("a<b]"));
+    asvJSON bad;
+    // Malformed markup is named: top-level text, tag mismatch, attribute with
+    // no value (XML 1.0 requires the value).
+    ASSERT(!bad.fromXML("just text"));
+    ASSERT(!bad.fromXML("<a>1</b>"));
+    ASSERT(!bad.fromXML("<e a></e>"));
+    // Multiple root elements are the documented tolerated extension, merged
+    // LAST-WINS per name (a repeated name replaces, distinct names coexist).
+    ASSERT(j.fromXML("<a/><b/>"));
+    ASSERT(j.getRoot()->get("a") != nullptr);
+    ASSERT(j.getRoot()->get("b") != nullptr);
+    ASSERT(j.fromXML("<a><k>1</k></a><a><k>2</k></a>"));
+    ASSERT_EQ(j.getRoot()->get("a")->get("k")->getInt(), int64_t(2));
+    // Encoder: name sanitizer (documented mapping), empty-root wrapper, and the
+    // scalar-root fallback.
+    asvJSON src;
+    ASSERT(src.parse("{\"k[0]\":1,\"\":{\"a\":1},\"1st\":2}"));
+    std::string x1 = src.toXML();
+    asvJSON back;
+    ASSERT(back.fromXML(x1));
+    ASSERT(back.getRoot()->get("k_0_") != nullptr);
+    ASSERT(back.getRoot()->get("item") != nullptr);
+    ASSERT(back.getRoot()->get("item1st") != nullptr);
+    ASSERT_EQ(back.toXML(), x1);
+    ASSERT(src.parse("{}"));
+    back = asvJSON();
+    ASSERT(back.fromXML(src.toXML()));               // <root type="object"> form
+    ASSERT(back.getRoot()->get("root")->type == asvJSONValue::OBJECT);
+    ASSERT(src.parse("\"hi\""));
+    back = asvJSON();
+    ASSERT(back.fromXML(src.toXML()));
+    ASSERT_EQ(back.getRoot()->get("root")->getStringView(), std::string_view("hi"));
+  }
+  // =============================== SVG ===============================
+  {
+    asvJSON j;
+    // The <svg> root decodes as an ordinary element (wrapper is data).
+    ASSERT(j.fromSVG("<svg xmlns=\"http://www.w3.org/2000/svg\">"
+                     "<a><b>1</b></a></svg>"));
+    ASSERT(j.getRoot()->get("svg")->get("a")->get("b")->getInt() == 1);
+    // Repeated key elements stay an ARRAY (no same-name collapse in SVG).
+    ASSERT(j.fromSVG("<defs><clipPath i=\"1\"/><clipPath i=\"2\"/></defs>"));
+    ASSERT(j.getRoot()->get("defs")->get("clipPath")->type == asvJSONValue::ARRAY);
+    ASSERT_EQ(j.getRoot()->get("defs")->get("clipPath")->size(), size_t(2));
+    // The encoder wraps EVERY root except a single "svg" key in <svg>, so a
+    // non-svg root document gains the wrapper key after one round (documented
+    // drift) and is byte-stable from there on.
+    asvJSON src;
+    ASSERT(src.parse("{\"g\":{\"@class\":\"x\",\"#text\":\"t\"}}"));
+    std::string o1 = src.toSVG();
+    asvJSON back;
+    ASSERT(back.fromSVG(o1));
+    ASSERT(back.getRoot()->get("svg") != nullptr);
+    asvJSON again;
+    ASSERT(again.fromSVG(back.toSVG()));
+    ASSERT_EQ(again.toSVG(), back.toSVG());
+    // Documented losses: empty array -> "", null attribute dropped, a special
+    // typed child -> empty element.
+    ASSERT(src.parse("{\"a\":[]}"));
+    back = asvJSON();
+    ASSERT(back.fromSVG(src.toSVG()));
+    ASSERT(back.getRoot()->get("svg")->get("a")->type == asvJSONValue::STRING);
+    ASSERT(src.parse("{\"e\":{\"@a\":null,\"@b\":2}}"));
+    o1 = src.toSVG();
+    ASSERT(o1.find("a=") == std::string::npos);
+    back = asvJSON();
+    ASSERT(back.fromSVG(o1));
+    ASSERT(back.getRoot()->get("svg")->get("e")->get("@b")->type == asvJSONValue::STRING);
+  }
+}
+
 TEST(testPlistReviewFixes) {
   // 1. NaN/Infinity round-trip: the DOUBLE case used to append ".0" to
   //    fmtDoubleVal's "nan"/"inf"/"-inf" literal (no '.', 'e' or 'E'), emitting
@@ -44754,6 +44926,7 @@ RUN(testCppReviewFixes);
 RUN(testPlistAuditRegressions);
 	RUN(testPlistFromAny);
 	RUN(testPlistReviewFixes);
+	RUN(testPlistXmlSvgFeatureMatrix);
 	RUN(testPlistSecurityFixes);
 
 	std::cout << "\n--- Bencode Serialization Tests ---\n";

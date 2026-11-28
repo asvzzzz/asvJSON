@@ -37,6 +37,13 @@
 //   - Non-OBJECT root: scalar/null/ARRAY roots are replaced by an empty
 //     <svg xmlns="..."></svg> - data is silently lost. Use an object root.
 //   - Multi-key root objects are wrapped in <svg> (guarantees single XML root).
+//     A SINGLE-key root whose key is not "svg" is wrapped as well: toSVG only
+//     emits the object directly for the root key "svg". Consequence for
+//     hand-written SVG whose root element is not <svg>: <text>hi</text> decodes
+//     to {"text":"hi"} but its own encoding re-reads as {"svg":{...,"text":"hi"}}
+//     - the wrapper key appears after one round. Byte-stable from there on
+//     (enc(dec(enc(t))) == enc(t)), and the wrapper carries @xmlns only, so no
+//     data is lost; documented normalization drift, not corruption.
 //   - Empty-string root key ("") produces element "<element>" (fallback name).
 //   - Element names are sanitized with xmlSanitizeElementName (the same rule the
 //     XML encoder uses): a key holding characters the XML name grammar forbids

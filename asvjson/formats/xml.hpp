@@ -94,7 +94,10 @@
 //     detection, matching a plain-text element.) This is what lets external
 //     mixed-content documents ("<x><b>z</b>123</x>") round-trip exactly; the
 //     encoder's asv:xc pin already routes text to raw strings, and the decoder
-//     now matches it for non-pinned external input too.
+//     now matches it for non-pinned external input too. The section ends at
+//     the FIRST "]]>" (XML 1.0 s2.7, the terminator is not allowed in the
+//     content): "<![CDATA[a<b]]]>" carries "a<b]" - the trailing "]" belongs
+//     to the terminator scan, not to a second bracket of the content.
 //   - A NaN/Infinity attribute value throws (it has no XML attribute text
 //     form); NaN/Infinity doubles in element content serialize as xsi:nil.
 //   - A C0 control byte other than tab, LF and CR has NO legal XML 1.0
