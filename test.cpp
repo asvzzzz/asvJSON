@@ -5462,6 +5462,186 @@ TEST(testObjectKeyEscapes) {
 	}
 }
 
+TEST(testCBORFeatureMatrix) {
+  // Wave 106 axis 1 (probe sw116): the RFC 8949 majors, the library tags and
+  // the documented conventions walked end-to-end. The code was clean.
+  auto bytes = [](const char* hex) {
+    std::string s;
+    for (const char* p = hex; p[0] && p[1]; p += 2)
+      s.push_back((char)std::stoi(std::string(p, 2), nullptr, 16));
+    return s;
+  };
+  auto encj = [](const asvJSON& j) {
+    std::vector<uint8_t> v = j.toCBOR();
+    return std::string(v.begin(), v.end());
+  };
+  {
+    asvJSON j;
+    // Major 0/1 boundaries: 23/24/16/32-bit heads, INT64_MIN, and the signed
+    // ceiling: a uint64 above INT64_MAX is a NAMED reject (INT is signed).
+    ASSERT(j.fromCBOR(bytes("17")));  ASSERT_EQ(j.getRoot()->getInt(), int64_t(23));
+    ASSERT(j.fromCBOR(bytes("1818"))); ASSERT_EQ(j.getRoot()->getInt(), int64_t(24));
+    ASSERT(j.fromCBOR(bytes("19ffff"))); ASSERT_EQ(j.getRoot()->getInt(), int64_t(65535));
+    ASSERT(j.fromCBOR(bytes("1affffffff"))); ASSERT_EQ(j.getRoot()->getInt(), int64_t(4294967295LL));
+    ASSERT(j.fromCBOR(bytes("3b7fffffffffffffff")));
+    asvJSON bad;
+    ASSERT(!bad.fromCBOR(bytes("1b8000000000000000")));
+    ASSERT(!bad.fromCBOR(bytes("3b8000000000000000")));
+    // Major 2/3: empty forms, invalid UTF-8 REJECTED in text (major 2 stays
+    // unchecked), declared lengths checked against the remaining input.
+    ASSERT(j.fromCBOR(bytes("40")));  j.getRoot();
+    ASSERT(j.fromCBOR(bytes("62c328")) == false);   // "a(" broken UTF-8
+    ASSERT(!bad.fromCBOR(bytes("6b7fffffffffffffff")));
+    // Indefinite strings: chunks concatenate; a mismatched chunk type and a
+    // nested indefinite string are named rejects.
+    ASSERT(j.fromCBOR(bytes("7f62736f626e616174ff")));
+    ASSERT_EQ(j.getRoot()->getStringView(), std::string_view("sonat"));
+    ASSERT(!bad.fromCBOR(bytes("7f416161ff")));
+    ASSERT(!bad.fromCBOR(bytes("7f7f6161ffff")));
+    // Major 4/5: definite + indefinite, duplicate keys last-wins, count vs
+    // remaining bytes checked BEFORE reserve, trailing bytes rejected.
+    ASSERT(j.fromCBOR(bytes("83010203")));
+    ASSERT(j.fromCBOR(bytes("9f01029f03ffff")));
+    ASSERT(j.fromCBOR(bytes("a2616101616102")));
+    ASSERT_EQ(j.getRoot()->get("a")->getInt(), int64_t(2));
+    ASSERT(j.fromCBOR(bytes("bf616101ff")));
+    ASSERT(!bad.fromCBOR(bytes("9a000f4240")));    // array(1000000) in 6 bytes
+    ASSERT(!bad.fromCBOR(bytes("0102")));          // trailing bytes
+    ASSERT(!bad.fromCBOR(bytes("ff")));            // break at top level
+    // Major 6: tag 1 splits by payload type (INT -> TIMESTAMP, DOUBLE ->
+    // DATETIME); the library tags; every OTHER tag is a passthrough of the
+    // tagged value (bignum c2 43010000 -> BINARY, tag 0 -> STRING, self-
+    // describe 55799 unwraps, unknown tag 120 -> inner value).
+    ASSERT(j.fromCBOR(bytes("c11a55314440")));
+    ASSERT(j.getRoot()->type == asvJSONValue::TIMESTAMP);
+    ASSERT(j.fromCBOR(bytes("c1fb40146bcc47d5c26f")));
+    ASSERT(j.getRoot()->type == asvJSONValue::DATETIME);
+    ASSERT(j.fromCBOR(bytes("c44c000102030405060708090a0b")));
+    ASSERT(j.getRoot()->type == asvJSONValue::OBJECTID);
+    ASSERT(j.fromCBOR(bytes("c443010203")));       // wrong len -> BINARY
+    ASSERT(j.getRoot()->type == asvJSONValue::BINARY);
+    ASSERT(j.fromCBOR(bytes("c243010000")));       // bignum -> BINARY
+    ASSERT(j.getRoot()->type == asvJSONValue::BINARY);
+    ASSERT(j.fromCBOR(bytes("d9d9f71a0000002a"))); // self-describe -> 42
+    ASSERT_EQ(j.getRoot()->getInt(), int64_t(42));
+    ASSERT(j.fromCBOR(bytes("d878617a")));         // tag 120 passthrough
+    ASSERT_EQ(j.getRoot()->getStringView(), std::string_view("z"));
+    // tag 35: TEXT payload "a\0i" -> REGEX; a byte-string payload degrades;
+    // two NULs stay a plain STRING (wave 78).
+    ASSERT(j.fromCBOR(bytes("d82363610069")));
+    ASSERT(j.getRoot()->type == asvJSONValue::REGEX);
+    ASSERT(j.fromCBOR(bytes("d82343610069")));     // bytes payload -> BINARY
+    ASSERT(j.getRoot()->type == asvJSONValue::BINARY);
+    ASSERT(j.fromCBOR(bytes("d823656100620063"))); // two NULs
+    ASSERT(j.getRoot()->type == asvJSONValue::STRING);
+    // tag 257 EXTENSION (257 = 0x0101), tag 258 CUSTOM_TAG; wrong shapes
+    // degrade to the plain array.
+    ASSERT(j.fromCBOR(bytes("d901018207423100")));
+    ASSERT(j.getRoot()->type == asvJSONValue::EXTENSION);
+    ASSERT(j.fromCBOR(bytes("d9010282617505")));
+    ASSERT(j.getRoot()->type == asvJSONValue::CUSTOM_TAG);
+    ASSERT(j.fromCBOR(bytes("d901018107")));
+    ASSERT(j.getRoot()->type == asvJSONValue::ARRAY);
+    // Major 7: literals, undefined/simple 0..19 -> null, reserved 24..31
+    // rejected, all three float forms decode.
+    ASSERT(j.fromCBOR(bytes("f4")));  ASSERT(j.getRoot()->type == asvJSONValue::BOOL_VAL);
+    ASSERT(j.fromCBOR(bytes("f7")));  ASSERT(j.getRoot()->type == asvJSONValue::NULL_VAL);
+    ASSERT(j.fromCBOR(bytes("f0")));  ASSERT(j.getRoot()->type == asvJSONValue::NULL_VAL);
+    ASSERT(!bad.fromCBOR(bytes("f818")));
+    ASSERT(!bad.fromCBOR(bytes("f81f")));
+    ASSERT(j.fromCBOR(bytes("f93c00")));           // half 1.0
+    ASSERT(j.getRoot()->type == asvJSONValue::DOUBLE);
+    ASSERT(j.fromCBOR(bytes("f97bff")));           // half max 65504
+    ASSERT_EQ(j.getRoot()->getDouble(), 65504.0);
+    ASSERT(j.fromCBOR(bytes("fa42960000")));       // float32 75.0
+    ASSERT(j.fromCBOR(bytes("fbfff0000000000000")));  // -inf
+    ASSERT(std::isinf(j.getRoot()->getDouble()));
+    // Encoder: minimal-code spot checks.
+    asvJSON e;
+    ASSERT(e.parse("23"));  ASSERT_EQ(encj(e), bytes("17"));
+    ASSERT(e.parse("24"));  ASSERT_EQ(encj(e), bytes("1818"));
+    ASSERT(e.parse("-24")); ASSERT_EQ(encj(e), bytes("37"));
+    ASSERT(e.parse("null")); ASSERT_EQ(encj(e), bytes("f6"));   // never 0xF7
+    ASSERT(e.parse("{\"a\":1}")); ASSERT_EQ(encj(e), bytes("a1616101"));
+  }
+  {
+    // Special-type round trip (tree equal + byte fixed point from round 1):
+    // the five library tags re-encode exactly.
+    const char* fixtures[] = {
+      "{\"v\":\"2024-01-01T00:00:00Z\"}",
+      "{\"v\":{\"$binary\":{\"base64\":\"aGk=\",\"subType\":\"00\"}}}",
+      "{\"v\":{\"$binary\":{\"base64\":\"\",\"subType\":\"00\"}}}",
+      "{\"v\":{\"$binary\":{\"base64\":\"AQID\",\"subType\":\"07\"}}}",
+      "{\"v\":{\"$oid\":\"0123456789abcdef01234567\"}}",
+      "{\"v\":{\"$regex\":\"a|b\",\"$options\":\"i\"}}",
+      "{\"v\":{\"$customTag\":{\"name\":\"u\",\"value\":5}}}",
+      "{\"v\":{\"$customTag\":{\"name\":\"u\",\"value\":null}}}",
+    };
+    for (const char* f : fixtures) {
+      asvJSON src;
+      ASSERT(src.parse(f));
+      std::string e1 = encj(src);
+      asvJSON k;
+      ASSERT(k.fromCBOR(e1));
+      ASSERT(*src.getRoot() == *k.getRoot());
+      std::string e2 = encj(k);
+      ASSERT_EQ(e1, e2);
+    }
+    // DATETIME inherits float64 (documented): an out-of-window DATETIME renders
+    // via the "null" text convention in JSON but CBOR simply writes the float
+    // seconds it can - the guard lives in fmtDateTimeVal, not here; the raw
+    // int64 seconds ride the DOUBLE with rounding (documented loss).
+    // Depth: the documented asymmetry - 49 containers legal only when the
+    // innermost is EMPTY; with a leaf the cap is 48.
+    auto chain = [](int n, bool innerEmpty) {
+      std::unique_ptr<asvJSONValue> cur = asvJSONValue::makeObject();
+      if (!cur) return std::unique_ptr<asvJSONValue>{};
+      if (!innerEmpty) { auto x = asvJSONValue::makeNull(); cur->obj->emplace("x", std::move(x)); }
+      for (int k = 0; k < n; ++k) {
+        auto o = asvJSONValue::makeObject();
+        o->obj->emplace("k", std::move(cur));
+        cur = std::move(o);
+      }
+      return cur;
+    };
+    {
+      asvJSON j;
+      j.setRoot(chain(48 - 1, true));       // 48 containers, innermost empty
+      std::string e = encj(j);
+      asvJSON k;
+      ASSERT(k.fromCBOR(e));                // legal
+      ASSERT(*j.getRoot() == *k.getRoot());
+    }
+    {
+      asvJSON j;
+      j.setRoot(chain(49 - 1, true));       // 49 containers, innermost empty
+      std::string e = encj(j);              // CBOR admits 49 (documented)
+      asvJSON k;
+      ASSERT(k.fromCBOR(e));
+      ASSERT(*j.getRoot() == *k.getRoot());
+    }
+    {
+      asvJSON j;
+      j.setRoot(chain(49 - 1, false));      // 49 containers with a leaf: throws
+      bool threw = false;
+      try { j.toCBOR(); } catch (const asvJSONError&) { threw = true; }
+      ASSERT(threw);
+    }
+    // The encoder validates UTF-8 (RFC 8949 3.1) where the factory lets raw
+    // bytes through.
+    auto o = asvJSONValue::makeObject();
+    o->obj->emplace("k", asvJSONValue::makeString(std::string("a\xC3\x28", 3)));
+    asvJSON j2;
+    j2.setRoot(std::move(o));
+    bool threw = false;
+    try { j2.toCBOR(); } catch (const asvJSONError& ex) {
+      threw = true;
+      ASSERT_EQ(std::string(ex.what()), std::string("CBOR invalid UTF-8 in text string"));
+    }
+    ASSERT(threw);
+  }
+}
+
 TEST(testCBORSecurityFixes) {
 	// Encoder depth symmetry for tag-based types: the encoder must not emit bytes
 	// that its own decoder rejects. Decoder increments depth for the tag AND for
@@ -44788,6 +44968,8 @@ RUN(testCBORFloat16);
 	RUN(testCBORNestingDepthBoundary);
 	RUN(testCBORDatetimeFloat64PrecisionLimit);
 	RUN(testCBORRawNumberBecomesString);
+	RUN(testCBORSecurityFixes);
+	RUN(testCBORFeatureMatrix);
 
 	std::cout << "\n--- Protobuf Tests ---\n";
 	RUN(testProtobufBasic);
@@ -44812,6 +44994,7 @@ RUN(testCBORFloat16);
 	RUN(testProtobufAuditFixesRound2);
 	RUN(testProtobufAuditFixesRound3);
 	RUN(testProtobufSecurityFixes);
+	RUN(testProtobufReviewFixes);
 
 	std::cout << "\n--- XML Serialization Tests ---\n";
 	RUN(testToXML);
@@ -45034,6 +45217,7 @@ RUN(testCppReviewFixes);
 	RUN(testDotenvComments);
 	RUN(testDotenvReviewFixes);
 	RUN(testDotenvAuditFixes);
+	RUN(testDotenvGrowthGuards);
 
 	std::cout << "\n--- Java Properties Serialization Tests ---\n";
 	RUN(testFromJavaProp);
@@ -45230,6 +45414,7 @@ RUN(testGoonQuotedFieldBrace);
 	RUN(testTronClassPropsGuard);
 	RUN(testDecodedKeyLengthCaps);
 	RUN(testADEEncoderDepthGuard);
+	RUN(testADEAuditFixes);
 	RUN(testCppInitializerPeelLinear);
 RUN(testCppTemplateTypeDepthGuard);
 	RUN(testXmlNamespaceScopeChain);

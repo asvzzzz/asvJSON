@@ -69,12 +69,26 @@
 // depth 1) would reject documents this parser already accepts today, so the
 // asymmetry is deliberate and left in place.
 //
-// A definite-length array/map header is validated against the bytes actually
-// left before anything is parsed or reserved: every element costs at least one
-// byte (two per map pair), so a count larger than the remaining input cannot
-// describe a valid document. The check matters because reserve() ran first --
-// 48 nested `array(1000000)` headers (240 bytes of input) each reserved an 8 MB
-// vector, 384 MB in total, before the first element was read.
+//   - A definite-length header is validated against the bytes actually
+//     left before anything is parsed or reserved: every element costs at least one
+//     byte (two per map pair), so a count larger than the remaining input cannot
+//     describe a valid document. The check matters because reserve() ran first --
+//     48 nested `array(1000000)` headers (240 bytes of input) each reserved an 8 MB
+//     vector, 384 MB in total, before the first element was read.
+//
+// Tag handling (matrix probe sw116, wave 106, pinned by testCBORFeatureMatrix):
+// the encoder emits tags 1 (DATETIME/TIMESTAMP), 4 (OBJECTID), 35 (REGEX), 257
+// (EXTENSION) and 258 (CUSTOM_TAG). Every OTHER tag -- including the RFC bignums
+// 2/3, the date-string tag 0 and the self-describe 55799 -- is a passthrough:
+// the tagged VALUE decodes on its own and the tag number is dropped (bignum
+// c2 43010000 decodes as BINARY 010000, NOT as the number 256; the value
+// survives as bytes, the type does not, and the re-encode loses the tag). A
+// known tag whose payload cannot build its special type degrades the same way:
+// tag 4 with a length other than 12 -> BINARY, tag 35 whose payload is NOT a
+// text string (a byte string, e.g.) -> BINARY, tag 257/258 whose array is not
+// the expected 2-element shape -> the plain ARRAY. No tag ever fabricates a
+// value and none is a decode error; the encoder never emits the passthrough
+// tags, so enc(dec(x)) == the tagless form from round 1.
 #include "../core.hpp"
 #include <cstdint>
 #include <cmath>
