@@ -21155,6 +21155,145 @@ TEST(testEncoderDepthGuards) {
   }
 }
 
+TEST(testYAMLCoreMatrix) {
+  // Wave 106 axis 4 (probe sw119): the documented error-detection rules and
+  // the core scalar/structure grammar walked end-to-end. The code was clean.
+  {
+    asvJSON j;
+    // Colon is a separator only before space/tab/EOL.
+    ASSERT(j.fromYAML("a:b"));    ASSERT(j.getRoot()->type == asvJSONValue::STRING);
+    ASSERT(j.fromYAML("10:30"));  ASSERT(j.getRoot()->type == asvJSONValue::STRING);
+    ASSERT(j.fromYAML("key: value"));
+    asvJSON bad;
+    ASSERT(!bad.fromYAML(": value"));                    // key expected
+    ASSERT(bad.getLastError().find("mapping key expected") != std::string::npos);
+    ASSERT(!bad.fromYAML("a: : b"));                     // value expected
+    ASSERT(j.fromYAML("k:"));
+    ASSERT(j.getRoot()->get("k")->type == asvJSONValue::NULL_VAL);
+    // YAML 1.2 CORE schema typing (NOT GOON literals): ~ / Null / NULL all
+    // null; True/TRUE/true all true; only DECIMAL ints type (0o17/0x1F/1_0
+    // stay strings - the 1.2 core resolves no YAML 1.1 forms); signed non-
+    // finite .inf/.nan spellings type, bare "inf" stays a STRING, 1e999 stays
+    // a STRING (conservative overflow rule, wave 83).
+    ASSERT(j.fromYAML("~"));
+    ASSERT(j.getRoot()->type == asvJSONValue::NULL_VAL);
+    ASSERT(j.fromYAML("[true, True, FALSE, null, Null, ~]"));
+    ASSERT(j.fromYAML("[0, -1, +1, 1.5, .5, 1e3]"));
+    ASSERT(j.getRoot()->get((size_t)2)->type == asvJSONValue::INT);
+    ASSERT(j.fromYAML("[0o17, 0x1F, 1_0]"));
+    for (size_t i = 0; i < 3; ++i)
+      ASSERT(j.getRoot()->get(i)->type == asvJSONValue::STRING);
+    ASSERT(j.fromYAML("[inf, +.inf, -.inf]"));
+    ASSERT(j.getRoot()->get((size_t)0)->type == asvJSONValue::STRING);   // bare inf: text
+    ASSERT(j.getRoot()->get((size_t)1)->type == asvJSONValue::DOUBLE);
+    ASSERT(j.fromYAML("1e999"));
+    ASSERT(j.getRoot()->type == asvJSONValue::STRING);
+    // Scalar forms.
+    ASSERT(j.fromYAML("'it''s'"));
+    ASSERT_EQ(j.getRoot()->getStringView(), std::string_view("it's"));
+    ASSERT(j.fromYAML("\"a\\tb\\u0041\\x42\""));
+    ASSERT_EQ(j.getRoot()->getStringView(), std::string_view("a\tbAB"));
+    ASSERT(j.fromYAML("\"\\uD83D\\uDE00\""));
+    ASSERT(j.getRoot()->getStringLen() == 4);                            // surrogate pair
+    ASSERT(!bad.fromYAML("\"abc"));                                      // unterminated
+    ASSERT(!bad.fromYAML("\"x\" y"));                                    // trailing after quote
+  }
+  {
+    asvJSON j;
+    // Flow: nesting, unterminated named reject, trailing named reject; GOON
+    // literals are NOT accepted inside flow (the {a:b} plain-key case stringifies).
+    ASSERT(j.fromYAML("[1, 2, [3]]"));
+    ASSERT(j.fromYAML("{a: 1, b: {c: 2}}"));
+    asvJSON bad;
+    ASSERT(!bad.fromYAML("[1, 2"));
+    ASSERT(bad.getLastError().find("unterminated flow") != std::string::npos);
+    ASSERT(!bad.fromYAML("[1,2] junk"));
+    ASSERT(bad.getLastError().find("trailing content") != std::string::npos);
+    // Block structure errors (the documented detectors).
+    ASSERT(j.fromYAML("a:\n  b:\n    c: 1"));
+    ASSERT(j.fromYAML("k:\n- 1\n- 2"));
+    ASSERT(j.fromYAML("- a: 1\n- a: 2"));
+    ASSERT(j.fromYAML("- - 1\n  - 2"));
+    ASSERT(!bad.fromYAML("a: 1\n  b: 2"));            // inconsistent indentation
+    ASSERT(bad.getLastError().find("inconsistent indentation") != std::string::npos);
+    ASSERT(!bad.fromYAML("a: 1\n- b"));               // seq/map mixed at one level
+    // Plain folding: one break -> space, blank line -> \n, a key-looking
+    // continuation ENDS the fold and the deeper line is the named indent error.
+    ASSERT(j.fromYAML("k: one\n  two\n"));
+    ASSERT_EQ(j.getRoot()->get("k")->getStringView(), std::string_view("one two"));
+    ASSERT(j.fromYAML("k: one\n\n  two\n"));
+    ASSERT_EQ(j.getRoot()->get("k")->getStringView(), std::string_view("one\ntwo"));
+    ASSERT(!bad.fromYAML("k: one\n  b: 2\n"));
+    // Block scalars: chomping, indent indicator, garbage after the header,
+    // tabs (indent = error, body content = data).
+    ASSERT(j.fromYAML("k: |\n  a\n  b\n"));
+    ASSERT_EQ(j.getRoot()->get("k")->getStringView(), std::string_view("a\nb\n"));
+    ASSERT(j.fromYAML("k: |-\n  a\n  b\n"));
+    ASSERT_EQ(j.getRoot()->get("k")->getStringView(), std::string_view("a\nb"));
+    ASSERT(j.fromYAML("k: |+\n  a\n\n"));
+    ASSERT_EQ(j.getRoot()->get("k")->getStringView(), std::string_view("a\n\n"));
+    ASSERT(j.fromYAML("k: >\n  a\n  b\n"));
+    ASSERT_EQ(j.getRoot()->get("k")->getStringView(), std::string_view("a b\n"));
+    ASSERT(j.fromYAML("k: |2\n    a\n"));
+    ASSERT_EQ(j.getRoot()->get("k")->getStringView(), std::string_view("  a\n"));
+    ASSERT(!bad.fromYAML("k: | foo\n  a\n"));
+    ASSERT(bad.getLastError().find("unexpected content after block scalar header") != std::string::npos);
+    ASSERT(!bad.fromYAML("\tk: 1"));
+    ASSERT(bad.getLastError().find("tab used as indentation") != std::string::npos);
+    ASSERT(j.fromYAML("k: |\n  a\tb\n"));             // tab inside body = data
+  }
+  {
+    asvJSON j;
+    // Comments never hijack data (wave 66 scanner rule): a ': ' INSIDE a
+    // trailing comment must not re-key the line.
+    ASSERT(j.fromYAML("# top\na: 1 # trail\n# foot"));
+    ASSERT(j.getRoot()->get("a")->type == asvJSONValue::INT);
+    ASSERT(j.fromYAML("- 24.0 #a: 1"));
+    ASSERT(j.getRoot()->type == asvJSONValue::ARRAY);
+    ASSERT(j.getRoot()->size() == 1);
+    // Documents.
+    ASSERT(j.fromYAML("a: 1\n---\nb: 2"));
+    ASSERT(j.getRoot()->type == asvJSONValue::ARRAY);
+    ASSERT(j.fromYAML("--- a: 1"));
+    ASSERT(j.getRoot()->type == asvJSONValue::OBJECT);
+    ASSERT(j.fromYAML("a: 1\n---\n"));
+    ASSERT(j.getRoot()->get((size_t)1)->type == asvJSONValue::NULL_VAL);
+    ASSERT(j.fromYAML("---abc: 1"));                  // marker text, not a break
+    // Anchors: nested/flow anchors resolve, self-reference and undefined
+    // aliases are rejected.
+    ASSERT(j.fromYAML("a: &x 1\nb: *x"));
+    ASSERT(j.fromYAML("a: &x {p: 1}\nb: *x"));
+    asvJSON bad;
+    ASSERT(!bad.fromYAML("b: *x"));
+    ASSERT(!bad.fromYAML("a: &x [*x]"));
+    // Tags: core schema validation, binary/regex/custom, !!seq kind check.
+    ASSERT(j.fromYAML("k: !!str 5"));
+    ASSERT(j.getRoot()->get("k")->type == asvJSONValue::STRING);
+    ASSERT(!bad.fromYAML("k: !!int abc"));
+    ASSERT(bad.getLastError().find("invalid !!int value") != std::string::npos);
+    ASSERT(j.fromYAML("k: !!binary aGk="));
+    ASSERT(j.getRoot()->get("k")->type == asvJSONValue::BINARY);
+    ASSERT(j.fromYAML("k: !regex \"a\\u007Cb|i\""));  // escaped pipe splits RIGHT (wave 6x)
+    ASSERT(j.getRoot()->get("k")->type == asvJSONValue::REGEX);
+    ASSERT(j.fromYAML("k: !mytag 5"));
+    ASSERT(j.getRoot()->get("k")->type == asvJSONValue::CUSTOM_TAG);
+    ASSERT(j.fromYAML("k: !mytag"));                  // bare tag: CUSTOM_TAG + null
+    ASSERT(j.getRoot()->get("k")->type == asvJSONValue::CUSTOM_TAG);
+    ASSERT(j.fromYAML("k: !!set {a, b}"));            // set marker object
+    ASSERT(j.fromYAML("k: !!omap [{a: 1}, {b: 2}]"));
+    asvJSON bad2;
+    ASSERT(!bad2.fromYAML("k: !!seq {a: 1}"));        // kind mismatch throws
+    // Self-consistency spot checks for the whole corpus above is done by the
+    // probe; here pin the round trip of one mixed-shape document.
+    ASSERT(j.fromYAML("a:\n  - 1\n  - b: {c: d}\ne: |\n  x\n"));
+    std::string y1 = j.toYAML(false);
+    asvJSON k;
+    ASSERT(k.fromYAML(y1));
+    ASSERT(*j.getRoot() == *k.getRoot());
+    ASSERT_EQ(k.toYAML(false), y1);
+  }
+}
+
 TEST(testYAMLNestedAnchors) {
   // An anchored value that itself contains *alias references used to be
   // stored UNRESOLVED by the pre-scan (yamlParseInlineValue left "*name"
@@ -45294,6 +45433,7 @@ RUN(testTOONReviewFixes);
 	RUN(testCustomTagDepthGuard);
 	RUN(testEncoderDepthGuards);
 	RUN(testYAMLNestedAnchors);
+	RUN(testYAMLCoreMatrix);
 	RUN(testADEAnchorExpansionGuard);
 	RUN(testYAMLSeqNormalizeLinear);
 RUN(testSpecialTypeEdgeRoundTrips);
