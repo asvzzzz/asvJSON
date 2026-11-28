@@ -18995,6 +18995,180 @@ TEST(testTomlSpecConformance) {
   }
 }
 
+TEST(testCsvFeatureMatrix) {
+  // Wave 105 (CSV matrix, probe sw112): the decoder is clean, so this test pins
+  // the documented rule set that had never been walked end-to-end.
+  // Root shape: the decode ALWAYS yields an ARRAY of row objects.
+  {
+    asvJSON j;
+    ASSERT(j.fromCSV("a,b\n1,2\n"));
+    ASSERT(j.getRoot()->type == asvJSONValue::ARRAY);
+    ASSERT_EQ(j.getRoot()->size(), size_t(1));
+    ASSERT_EQ(j.getRoot()->get((size_t)0)->get("a")->getInt(), int64_t(1));
+    // header only carries no record -> named error, not an empty array
+    ASSERT(!j.fromCSV("a,b\n"));
+    ASSERT_EQ(j.getLastError(), std::string("no data rows"));
+    ASSERT(!j.fromCSV(""));
+    ASSERT(!j.fromCSV("\n"));                       // blank lines are skipped
+    // a legacy-Mac CR-only document stays ONE physical line -> rejected
+    ASSERT(!j.fromCSV("a,b\r1,2\r"));
+    ASSERT(j.fromCSV("a,b\r\n1,2\r\n"));
+    ASSERT(j.fromCSV("a,b\n1,2"));                  // no trailing newline
+    ASSERT(j.fromCSV("a,b\n\n1,2\n"));              // interior blank line skipped
+    ASSERT(j.fromCSV("\xEF\xBB\xBF" "a\n1\n"));     // BOM stripped
+  }
+  // Header rules: quoted header names keep spaces, duplicate columns are named,
+  // an over-wide row is rejected except a trailing BARE empty field.
+  {
+    asvJSON j;
+    ASSERT(j.fromCSV("\"a b\",c\n1,2\n"));
+    ASSERT(j.getRoot()->get((size_t)0)->get("a b") != nullptr);
+    ASSERT(!j.fromCSV("a,a\n1,2\n"));
+    ASSERT_EQ(j.getLastError(), std::string("CSV: duplicate column header \"a\""));
+    ASSERT(!j.fromCSV("a\n1,2\n"));
+    ASSERT(j.fromCSV("a,b\n1,2,\n"));               // trailing bare empty ok
+    ASSERT(!j.fromCSV("a,b\n1,2,\"\"\n"));          // quoted empty = a real value
+    ASSERT(j.fromCSV("a,b\n1\n"));                  // narrow row pads with null
+    ASSERT(j.getRoot()->get((size_t)0)->get("b")->type == asvJSONValue::NULL_VAL);
+    // Cells are NOT trimmed: spaces are data (RFC 4180).
+    ASSERT(j.fromCSV("a , b \n 1 , 2 \n"));
+    ASSERT(j.getRoot()->get((size_t)0)->get("a ") != nullptr);
+    ASSERT_EQ(j.getRoot()->get((size_t)0)->get("a ")->getStringView(), std::string_view(" 1 "));
+    ASSERT(j.fromCSV("a.b\n1\n"));                  // a dotted header stays a flat key
+    ASSERT(j.getRoot()->get((size_t)0)->get("a.b") != nullptr);
+  }
+  // Quoting and typing.
+  {
+    asvJSON j;
+    ASSERT(j.fromCSV("a\n\"x,y\"\n"));
+    ASSERT_EQ(j.getRoot()->get((size_t)0)->get("a")->getStringView(), std::string_view("x,y"));
+    ASSERT(j.fromCSV("a\n\"he said \"\"hi\"\"\"\n"));
+    ASSERT_EQ(j.getRoot()->get((size_t)0)->get("a")->getStringView(), std::string_view("he said \"hi\""));
+    ASSERT(j.fromCSV("a\n\"line1\nline2\"\n"));     // a quoted cell spans lines
+    ASSERT_EQ(j.getRoot()->get((size_t)0)->get("a")->getStringView(), std::string_view("line1\nline2"));
+    ASSERT(j.fromCSV("a\n\"\"\n"));                 // quoted empty -> STRING ""
+    ASSERT(j.getRoot()->get((size_t)0)->get("a")->type == asvJSONValue::STRING);
+    ASSERT_EQ(j.getRoot()->get((size_t)0)->get("a")->getStringLen(), size_t(0));
+    ASSERT(!j.fromCSV("a\n\"abc\n"));               // unterminated quote
+    ASSERT(j.fromCSV("a\nfoo\"bar\"baz\n"));        // tolerant interior quotes
+    ASSERT_EQ(j.getRoot()->get((size_t)0)->get("a")->getStringView(), std::string_view("foobarbaz"));
+    ASSERT(j.fromCSV("a\n\"a\\tb\"\n"));            // CSV has no backslash escapes
+    ASSERT_EQ(j.getRoot()->get((size_t)0)->get("a")->getStringView(), std::string_view("a\\tb"));
+    ASSERT(j.fromCSV("a,b,c\n1,-2,+3\n"));          // the '+' extension types
+    ASSERT(j.fromCSV("a,b\n1.5,1e3\n"));
+    ASSERT(j.fromCSV("a,b,c\n0,-0,+0\n"));
+    ASSERT(j.fromCSV("a,b\ntrue,false\n"));
+    ASSERT(j.fromCSV("a\nnull\n"));
+    ASSERT(j.fromCSV("a\n.5\n"));                   // JSON grammar: no leading dot
+    ASSERT(j.getRoot()->get((size_t)0)->get("a")->type == asvJSONValue::STRING);
+    ASSERT(j.fromCSV("a\n5.\n"));
+    ASSERT(j.getRoot()->get((size_t)0)->get("a")->type == asvJSONValue::STRING);
+    ASSERT(j.fromCSV("a\n007\n"));                  // leading zeros stay text
+    ASSERT_EQ(j.getRoot()->get((size_t)0)->get("a")->getStringView(), std::string_view("007"));
+    ASSERT(j.fromCSV("a\n0x10\n"));
+    // Non-finite spellings are never numbers here: they stay text, with or
+    // without the allowNaNInfinity knob (CSV has no inf/nan literal).
+    asvJSON n;
+    n.allowNaNInfinity = true;
+    ASSERT(n.fromCSV("a\nInfinity\n"));
+    ASSERT(n.getRoot()->get((size_t)0)->get("a")->type == asvJSONValue::STRING);
+    ASSERT(j.fromCSV("a\nNaN\n"));
+    ASSERT(j.getRoot()->get((size_t)0)->get("a")->type == asvJSONValue::STRING);
+    ASSERT(j.fromCSV("a\n18446744073709551615\n"));
+    ASSERT(j.getRoot()->get((size_t)0)->get("a")->raw_number);
+  }
+  // Formula-injection guard, both directions (rule 1 + rule 2).
+  {
+    asvJSON j;
+    ASSERT(j.fromCSV("a\n'=cmd\n"));                // guard stripped on decode
+    ASSERT_EQ(j.getRoot()->get((size_t)0)->get("a")->getStringView(), std::string_view("=cmd"));
+    ASSERT(j.fromCSV("a\n=cmd\n"));                 // a bare =cell keeps its text
+    ASSERT_EQ(j.getRoot()->get((size_t)0)->get("a")->getStringView(), std::string_view("=cmd"));
+    ASSERT(j.fromCSV("a\n'@cmd\n"));
+    ASSERT_EQ(j.getRoot()->get((size_t)0)->get("a")->getStringView(), std::string_view("@cmd"));
+    ASSERT(j.fromCSV("a\n'x\n"));                   // not a guard prefix -> kept
+    ASSERT_EQ(j.getRoot()->get((size_t)0)->get("a")->getStringView(), std::string_view("'x"));
+    ASSERT(j.fromCSV("a\n\"'=x\"\n"));              // quoted: guard never applied
+    ASSERT_EQ(j.getRoot()->get((size_t)0)->get("a")->getStringView(), std::string_view("'=x"));
+    // DOCUMENTED LOSS: a hand-written bare '+5' loses the apostrophe AND then
+    // re-types as INT 5, because '+' is a CSV number prefix. A STRING "+5" must
+    // be quoted in the source to survive; the encoder always quotes it.
+    ASSERT(j.fromCSV("a\n'+5\n"));
+    ASSERT(j.getRoot()->get((size_t)0)->get("a")->type == asvJSONValue::INT);
+    asvJSON s;
+    ASSERT(s.parse(R"({"a":"+5"})"));
+    std::string out = s.toCSV();
+    ASSERT(out.find("\"+5\"") != std::string::npos);  // quoted, so the STRING survives
+    asvJSON back;
+    ASSERT(back.fromCSV(out));
+    ASSERT(back.getRoot()->get((size_t)0)->get("a")->type == asvJSONValue::STRING);
+  }
+  // Date cells: a BARE ISO-8601 cell with an offset types as DATETIME; the
+  // quoted form (what the encoder writes for a STRING that looks like a date)
+  // stays a STRING; a date-only cell never types.
+  {
+    asvJSON j;
+    ASSERT(j.fromCSV("d\n2024-01-01T00:00:00Z\n"));
+    ASSERT(j.getRoot()->get((size_t)0)->get("d")->type == asvJSONValue::DATETIME);
+    ASSERT(j.fromCSV("d\n\"2024-01-01T00:00:00Z\"\n"));
+    ASSERT(j.getRoot()->get((size_t)0)->get("d")->type == asvJSONValue::STRING);
+    ASSERT(j.fromCSV("d\n2024-01-01\n"));
+    ASSERT(j.getRoot()->get((size_t)0)->get("d")->type == asvJSONValue::STRING);
+  }
+  // A NUL byte inside a cell survives (the length-aware path, wave 68) and the
+  // document is a byte fixed point.
+  {
+    std::string doc("a\nx\0y\n", 6);
+    asvJSON j;
+    ASSERT(j.fromCSV(std::string_view(doc)));
+    const asvJSONValue* v = j.getRoot()->get((size_t)0)->get("a");
+    ASSERT(v->type == asvJSONValue::STRING);
+    ASSERT_EQ(v->getStringLen(), size_t(3));
+    ASSERT_EQ(v->getStringView()[1], '\0');
+    std::string e1 = j.toCSV();
+    asvJSON k;
+    ASSERT(k.fromCSV(std::string_view(e1)));
+    ASSERT_EQ(k.toCSV(), e1);
+  }
+  // The encoder direction: the documented root-shape drift.
+  {
+    struct Drift { const char* json; const char* expect; };
+    const Drift d[] = {
+      { R"({"a":1,"b":2})",                      R"([{"a":1,"b":2}])" },
+      { R"({"a":{"b":1}})",                      R"([{"a.b":1}])" },
+      { R"({"a":{"b":{"c":1}}})",                R"([{"a.b.c":1}])" },
+      { R"({"a":{"b":{}}})",                     R"([{"a.b":"{}"}])" },
+      { R"([{"a":1},{"a":2}])",                  R"([{"a":1},{"a":2}])" },
+      { R"(["a","b"])",                          R"([{"value":"a"},{"value":"b"}])" },
+      { R"([1,2,3])",                            R"([{"value":1},{"value":2},{"value":3}])" },
+      { R"({"items":[{"x":1}]})",                R"([{"items":"[{\"x\":1}]"}])" },
+      { R"({"a":null,"b":1})",                   R"([{"a":null,"b":1}])" },
+      { R"({"a":"x,y"})",                        R"([{"a":"x,y"}])" },
+      { R"({"a":""})",                           R"([{"a":""}])" },
+      { R"({"a":"=cmd"})",                       R"([{"a":"=cmd"}])" },
+    };
+    for (const auto& t : d) {
+      asvJSON src;
+      ASSERT(src.parse(std::string(t.json)));
+      std::string c1 = src.toCSV();
+      asvJSON back;
+      ASSERT(back.fromCSV(c1));
+      asvJSON want;
+      ASSERT(want.parse(std::string(t.expect)));
+      ASSERT(*back.getRoot() == *want.getRoot());
+      asvJSON again;
+      ASSERT(again.fromCSV(back.toCSV()));
+      ASSERT_EQ(back.toCSV(), c1);                  // fixed point after one round
+    }
+    // Empty roots produce an empty document, which is rejected on read-back.
+    asvJSON e;
+    ASSERT(e.parse("{}"));
+    ASSERT_EQ(e.toCSV(), std::string(""));
+    asvJSON r;
+    ASSERT(!r.fromCSV(""));
+  }
+}
+
 TEST(testToJSONLines) {
   // Array of objects -> one JSON line per element
   {
@@ -44192,6 +44366,7 @@ RUN(testCBORFloat16);
 	RUN(testCsvAuditCells);
 	RUN(testCsvAuditReview);
 	RUN(testCsvOutOfRangeDatetime);
+	RUN(testCsvFeatureMatrix);
 	
 	std::cout << "\n--- TOON Serialization Tests ---\n";
 	RUN(testToTOON);
