@@ -311,6 +311,154 @@ TEST(testGetBinary) {
 	ASSERT_EQ(bin[0], 0xAA);
 }
 
+TEST(testCoreParseMatrix) {
+  // Wave 106 axis 6 (probe sw121): the core JSON parser walked against RFC 8259
+  // plus every documented extension. The code was clean; this pins the rules.
+  {
+    asvJSON j;
+    // Literals are lowercase-only; an empty/whitespace-only document names its
+    // own error (wave 101 rule inherited by parse()).
+    ASSERT(j.parse("true"));  ASSERT(j.getRoot()->type == asvJSONValue::BOOL_VAL);
+    asvJSON bad;
+    ASSERT(!bad.parse("True"));
+    ASSERT(!bad.parse("tru"));
+    ASSERT(!bad.parse(""));
+    ASSERT(bad.getLastError().find("Empty input") != std::string::npos);
+    ASSERT(!bad.parse("  \n "));
+    // Number grammar: JSON-strict forms reject, exponent forms all parse.
+    ASSERT(!bad.parse(".5"));
+    ASSERT(!bad.parse("5."));
+    ASSERT(!bad.parse("01"));
+    ASSERT(!bad.parse("+5"));
+    ASSERT(!bad.parse("1e"));
+    ASSERT(j.parse("[0,-0,123,-456,0.0,-1.5,1e2,1E2,1e+2,1e-2]"));
+    ASSERT(j.parse("9223372036854775807"));   // INT64_MAX exact
+    ASSERT(j.parse("-9223372036854775808"));  // INT64_MIN exact
+    // uint64 past INT64_MAX: raw_number STRING, byte-exact through re-parse.
+    ASSERT(j.parse("18446744073709551615"));
+    ASSERT(j.getRoot()->type == asvJSONValue::STRING);
+    ASSERT(j.getRoot()->raw_number);
+    std::string r = j.serialize();
+    ASSERT_EQ(r, std::string("18446744073709551615"));
+    ASSERT(j.parse(r));
+    ASSERT(j.getRoot()->type == asvJSONValue::STRING);
+    // Overflow vs underflow (DOM/SAX parity): overflow + allowNaNInfinity ->
+    // Infinity DOUBLE; underflow is rejected with or without the knob.
+    ASSERT(!bad.parse("1e999"));
+    asvJSON nb;
+    nb.allowNaNInfinity = true;
+    ASSERT(nb.parse("1e999"));
+    ASSERT(nb.getRoot()->type == asvJSONValue::DOUBLE);
+    ASSERT(std::isinf(nb.getRoot()->getDouble()));
+    ASSERT(!bad.parse("1e-999"));
+    nb.allowNaNInfinity = true;
+    ASSERT(!nb.parse("1e-999"));
+    // Precision boundary (wave 63): 17 significant digits stay DOUBLE,
+    // 18 degrade to a raw_number STRING.
+    ASSERT(j.parse("1.7976931348623157e308"));   // DBL_MAX shortest repr
+    ASSERT(j.getRoot()->type == asvJSONValue::DOUBLE);
+    ASSERT(j.parse("0.428571428571428554"));
+    ASSERT(j.getRoot()->type == asvJSONValue::STRING);
+    ASSERT(j.getRoot()->raw_number);
+    // -0.0 keeps its sign through the double ".0" convention.
+    ASSERT(j.parse("-0.0"));
+    ASSERT_EQ(j.serialize(), std::string("-0.0"));
+  }
+  {
+    asvJSON j, bad;
+    // Escapes and strings: the full JSON escape set, \uXXXX, surrogate pairs
+    // -> 4-byte UTF-8; lone surrogates and raw control bytes are rejected.
+    ASSERT(j.parse("\"\\\"\\\\" "\\u002F" "\\b\\f\\n\\r\\t\""));
+    ASSERT_EQ(j.getRoot()->getStringLen(), size_t(8));
+    ASSERT(j.parse("\"\\uD83D\\uDE00\""));
+    ASSERT_EQ(j.getRoot()->getStringLen(), size_t(4));
+    ASSERT(!bad.parse("\"\\uD800\""));
+    ASSERT(!bad.parse("\"\\uDE00\""));
+    ASSERT(!bad.parse("\"a\tb\""));       // raw TAB inside a string
+    ASSERT(!bad.parse("\"\\u00GG\""));
+    // Invalid UTF-8 is accepted by default and rejected with the knob
+    // (wave 75 axis B; the flag is per-document).
+    asvJSON strict;
+    strict.validateUTF8 = true;
+    ASSERT(j.parse("\"\xC3\x28\""));
+    ASSERT(!strict.parse("\"\xC3\x28\""));
+  }
+  {
+    asvJSON j, bad;
+    // Structure errors are all named; the documented trailing-comma extension
+    // survives, an array HOLE does not.
+    ASSERT(!bad.parse("{\"a\" 1}"));
+    ASSERT(!bad.parse("{\"a\":1 \"b\":2}"));
+    ASSERT(!bad.parse("[1]]"));
+    ASSERT(!bad.parse("{\"a\":1"));
+    ASSERT(!bad.parse("{'a':1}"));
+    ASSERT(!bad.parse("[,1]"));
+    ASSERT(j.parse("[1,2,]"));           // documented extension
+    ASSERT(j.getRoot()->size() == 2);
+    // Duplicate keys: last-wins IN PLACE (the entry keeps its first position).
+    ASSERT(j.parse("{\"b\":1,\"a\":2,\"b\":3}"));
+    ASSERT_EQ(j.serialize(), std::string("{\"b\":3,\"a\":2}"));
+    // Comments: the core parser always accepts all three forms.
+    ASSERT(j.parse("// c\n{\"a\":1}"));
+    ASSERT(j.parse("/* c */ {\"a\":1}"));
+    ASSERT(j.parse("# c\n{\"a\":1}"));
+  }
+  {
+    asvJSON j;
+    // Whole-string ISO auto-typing: ONLY the T + offset spelling becomes a
+    // DATETIME; local and date-only forms stay STRING.
+    ASSERT(j.parse("\"2024-01-01T00:00:00Z\""));
+    ASSERT(j.getRoot()->type == asvJSONValue::DATETIME);
+    ASSERT(j.parse("\"2024-01-01T00:00:00\""));
+    ASSERT(j.getRoot()->type == asvJSONValue::STRING);
+    ASSERT(j.parse("\"2024-01-01\""));
+    ASSERT(j.getRoot()->type == asvJSONValue::STRING);
+    // Extended envelopes (wave 79 strictness + wave 78 NUL guard): a
+    // well-formed envelope types, an undecodable one stays a plain OBJECT.
+    ASSERT(j.parse("{\"$oid\":\"0123456789abcdef01234567\"}"));
+    ASSERT(j.getRoot()->type == asvJSONValue::OBJECTID);
+    ASSERT(j.parse("{\"$oid\":\"zz\"}"));
+    ASSERT(j.getRoot()->type == asvJSONValue::OBJECT);
+    ASSERT(j.parse("{\"$binary\":{\"base64\":\"aGk=\",\"subType\":\"07\"}}"));
+    ASSERT(j.getRoot()->type == asvJSONValue::EXTENSION);
+    ASSERT_EQ(j.getRoot()->ext_type, 7);
+    ASSERT(j.parse("{\"$binary\":{\"base64\":\"aGk=\"}}"));
+    ASSERT(j.getRoot()->type == asvJSONValue::BINARY);
+    ASSERT(j.parse("{\"$binary\":{\"base64\":\"!!!\"}}"));
+    ASSERT(j.getRoot()->type == asvJSONValue::OBJECT);
+    ASSERT(j.parse("{\"$regex\":\"a\",\"$options\":\"i\"}"));
+    ASSERT(j.getRoot()->type == asvJSONValue::REGEX);
+    ASSERT(j.parse("{\"$regex\":\"a\\u0000b\"}"));   // NUL policy: plain object
+    ASSERT(j.getRoot()->type == asvJSONValue::OBJECT);
+    ASSERT(j.parse("{\"$timestamp\":{\"t\":100,\"i\":7}}"));
+    ASSERT(j.getRoot()->type == asvJSONValue::TIMESTAMP);
+    ASSERT(j.parse("{\"$customTag\":{\"name\":\"u\",\"value\":5}}"));
+    ASSERT(j.getRoot()->type == asvJSONValue::CUSTOM_TAG);
+    // $set: sole key + all-string array -> flagged set object; anything else
+    // (non-strings, sibling keys) stays a plain object.
+    ASSERT(j.parse("{\"$set\":[\"a\",\"b\"]}"));
+    ASSERT(j.getRoot()->yaml_set);
+    ASSERT(j.parse("{\"$set\":[1,2]}"));
+    ASSERT(!j.getRoot()->yaml_set);
+    ASSERT(j.parse("{\"$set\":[\"a\"],\"x\":1}"));
+    ASSERT(!j.getRoot()->yaml_set);
+  }
+  {
+    // Depth contract: exactly 48 container levels parse, the 49th is named.
+    auto chain = [](int n) {
+      std::string s(n, '[');
+      s += "1";
+      s.append(std::string(n, ']'));
+      return s;
+    };
+    asvJSON j;
+    ASSERT(j.parse(chain(48)));
+    asvJSON bad;
+    ASSERT(!bad.parse(chain(49)));
+    ASSERT(bad.getLastError().find("depth") != std::string::npos);
+  }
+}
+
 TEST(testParseString) {
 	asvJSON json;
 	json.parse(std::string("\"hello\""));
@@ -45151,6 +45299,7 @@ int main() {
 	
 	std::cout << "\n--- Parse Tests ---\n";
 	RUN(testParseString);
+	RUN(testCoreParseMatrix);
 	RUN(testParseInt);
 	RUN(testParseDouble);
 	RUN(testParseTrue);
