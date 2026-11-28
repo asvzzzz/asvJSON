@@ -22885,6 +22885,139 @@ TEST(testRONComments) {
   }
 }
 
+TEST(testRONFeatureMatrix) {
+  // Wave 106 axis 2 (probe sw117): the RON feature set walked against the
+  // module header. The code was clean; this pins the verified rule set.
+  {
+    asvJSON j;
+    // Containers: struct / map / list / tuple / named / qualified / empty.
+    ASSERT(j.fromRON("(a: 1, b: 2)"));
+    ASSERT_EQ(j.getRoot()->get("a")->getInt(), int64_t(1));
+    ASSERT(j.fromRON("{\"x y\": 1}"));                       // map form
+    ASSERT(j.fromRON("(10, 20, 30)"));                       // tuple -> array
+    ASSERT(j.getRoot()->size() == 3);
+    ASSERT(j.fromRON("GameConfig( width: 800 )"));           // named wraps a key
+    ASSERT(j.getRoot()->get("GameConfig") != nullptr);
+    ASSERT(j.fromRON("()"));                                // () -> {}
+    ASSERT(j.getRoot()->type == asvJSONValue::OBJECT);
+    ASSERT_EQ(j.getRoot()->size(), size_t(0));
+    ASSERT(j.fromRON("(a: 1, b: [2, 3,],)"));                // trailing commas
+    // Root literals: [..]/{..} ACCEPTED; a bare closer is a named reject.
+    ASSERT(j.fromRON("[1,2]"));
+    ASSERT(j.fromRON("{\"a\":1}"));
+    asvJSON bad;
+    ASSERT(!bad.fromRON("]"));
+    ASSERT(!bad.fromRON("}"));
+    // Optionals and enum variants.
+    ASSERT(j.fromRON("Some(1)"));
+    ASSERT_EQ(j.getRoot()->getInt(), int64_t(1));
+    ASSERT(j.fromRON("None"));
+    ASSERT(j.getRoot()->type == asvJSONValue::NULL_VAL);
+    ASSERT(j.fromRON("Some()"));                            // lenient bare Some
+    ASSERT(j.getRoot()->type == asvJSONValue::NULL_VAL);
+    ASSERT(j.fromRON("Up"));
+    ASSERT(j.getRoot()->type == asvJSONValue::STRING);
+    // Numbers: radices, separators, dot forms, suffixes, lenient +/leading 0.
+    ASSERT(j.fromRON("[1_000, 0xFF, 0o17, 0b1010]"));
+    ASSERT_EQ(j.getRoot()->get((size_t)0)->getInt(), int64_t(1000));
+    ASSERT_EQ(j.getRoot()->get((size_t)1)->getInt(), int64_t(255));
+    ASSERT_EQ(j.getRoot()->get((size_t)2)->getInt(), int64_t(15));
+    ASSERT_EQ(j.getRoot()->get((size_t)3)->getInt(), int64_t(10));
+    ASSERT(j.fromRON("[.5, 5., 1e6, 1i8, 3.5f64]"));
+    ASSERT(j.getRoot()->get((size_t)0)->type == asvJSONValue::DOUBLE);
+    ASSERT(j.fromRON("+5"));
+    ASSERT_EQ(j.getRoot()->getInt(), int64_t(5));
+    ASSERT(j.fromRON("007"));
+    ASSERT_EQ(j.getRoot()->getInt(), int64_t(7));
+    ASSERT(j.fromRON("18446744073709551615"));              // out of range raw
+    ASSERT(j.getRoot()->raw_number);
+    // inf / NaN accepted natively (fromRON flips allowNaNInfinity itself).
+    ASSERT(j.fromRON("[inf, -inf, NaN]"));
+    ASSERT(std::isinf(j.getRoot()->get((size_t)0)->getDouble()));
+    // Strings / raw / chars / byte strings.
+    ASSERT(j.fromRON("\"a\\nb\\x41\\u{1F600}\""));
+    ASSERT(j.getRoot()->getStringView().find("\xF0\x9F\x98\x80") != std::string_view::npos);
+    ASSERT(!bad.fromRON("\"\\u{D800}\""));                  // lone surrogate
+    ASSERT(j.fromRON("r\"no \\escape\""));
+    ASSERT_EQ(j.getRoot()->getStringView(), std::string_view("no \\escape"));
+    ASSERT(j.fromRON("r#\"a\\nb\"#"));
+    ASSERT(j.fromRON("'a'"));
+    ASSERT_EQ(j.getRoot()->getStringView(), std::string_view("a"));
+    ASSERT(j.fromRON("b'Z'"));
+    ASSERT(j.fromRON("b\"abc\""));                          // byte string -> STRING
+    ASSERT(j.getRoot()->type == asvJSONValue::STRING);
+    // Ranges -> the $range envelope, keys stringified; comment inside a
+    // compound key is a NAMED reject.
+    ASSERT(j.fromRON("3..5"));
+    ASSERT(j.getRoot()->type == asvJSONValue::OBJECT);
+    ASSERT(j.getRoot()->get("$range") != nullptr);
+    ASSERT(j.fromRON("..=7.3"));
+    ASSERT(j.getRoot()->get("$range")->get("inclusive")->type == asvJSONValue::BOOL_VAL);
+    ASSERT(j.fromRON("{[1,2]: 1}"));                        // compound key text
+    ASSERT(j.getRoot()->get("[1,2]") != nullptr);
+    ASSERT(!bad.fromRON("{[/*c*/1]: 1}"));
+    // Comments and attribute headers.
+    ASSERT(j.fromRON("// c\n(a: 1)"));
+    ASSERT(j.fromRON("/* o /* i */ x */ (a: 1)"));          // nested block
+    ASSERT(j.fromRON("#![enable(impls)] (a: 1)"));
+    // Extended-JSON envelopes are recognized through the core parser.
+    ASSERT(j.fromRON("{\"$oid\":\"0123456789abcdef01234567\"}"));
+    ASSERT(j.getRoot()->type == asvJSONValue::OBJECTID);
+    ASSERT(j.fromRON("{\"$oid\":\"zz\"}"));                 // strict: plain OBJECT
+    ASSERT(j.getRoot()->type == asvJSONValue::OBJECT);
+    ASSERT(j.fromRON("{\"$customTag\":{\"name\":\"u\",\"value\":5}}"));
+    ASSERT(j.getRoot()->type == asvJSONValue::CUSTOM_TAG);
+  }
+  {
+    // Encoder direction + self-consistency (enc -> dec -> tree equal, byte
+    // fixed point from round 1 except documented normalizations).
+    struct R { const char* json; const char* must; } rows[] = {
+      { "{\"a\":1,\"b\":2}", "(" },                       // idents -> struct form
+      { "{\"GameConfig\":{\"width\":800}}", "GameConfig(" },
+      { "{\"A::B::C\":{\"x\":1}}", "\"A::B::C\"" },        // 3-seg stays a map
+      { "{\"a b\":1}", "\"a b\"" },
+      { "{\"d\":1.0}", "1.0" },
+    };
+    for (const auto& r : rows) {
+      asvJSON src;
+      ASSERT(src.parse(r.json));
+      std::string o1 = src.toRON();
+      ASSERT(o1.find(r.must) != std::string::npos);
+      asvJSON b1;
+      ASSERT(b1.fromRON(o1));
+      ASSERT(*src.getRoot() == *b1.getRoot());
+      ASSERT_EQ(b1.toRON(), o1);
+    }
+    // Depth: 48 nested groups parse, the 49th is a named reject (the core
+    // parser's cap, fromRON inherits it).
+    std::string deep48(48, '('), deep49(49, '(');
+    deep48 += "1"; deep48.append(std::string(48, ')'));
+    deep49 += "1"; deep49.append(std::string(49, ')'));
+    asvJSON j;
+    ASSERT(j.fromRON(deep48));
+    asvJSON bad;
+    ASSERT(!bad.fromRON(deep49));
+    // A 2000-deep programmatic tree: toRON degrades past MAX (never crashes);
+    // the degrade form normalizes at round 2 and is stable from there.
+    std::unique_ptr<asvJSONValue> cur = asvJSONValue::makeInt(7);
+    for (int k = 0; k < 2000 && cur; ++k) {
+      auto o = asvJSONValue::makeObject();
+      if (!o) break;
+      o->obj->emplace("a", std::move(cur));
+      cur = std::move(o);
+    }
+    asvJSON deep;
+    deep.setRoot(std::move(cur));
+    std::string d1 = deep.toRON();
+    asvJSON r1;
+    ASSERT(r1.fromRON(d1));
+    std::string d2 = r1.toRON();
+    asvJSON r2;
+    ASSERT(r2.fromRON(d2));
+    ASSERT_EQ(r2.toRON(), d2);                             // fixed point by round 2
+  }
+}
+
 TEST(testRONReviewFixes) {
   // 1. A type name whose SECOND segment is a RON literal (`A::Some`) is not
   // decodable -- the segment scanner stops at a literal and rolls back, so the
@@ -45148,6 +45281,7 @@ RUN(testSexprReviewFixes);
 	RUN(testFromRON);
 	RUN(testRONComments);
 RUN(testRONReviewFixes);
+	RUN(testRONFeatureMatrix);
 RUN(testRONCommentOrderAndPendants);
 RUN(testCommentRoundTripDegrade);
 RUN(testSchemaVsCoreNumericEquality);

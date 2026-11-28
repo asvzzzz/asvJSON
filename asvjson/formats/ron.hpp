@@ -49,8 +49,15 @@
 //     normalization). These forms are not valid in Rust's ron crate but are
 //     accepted here for leniency; the normalized text is what round-trips.
 //   - A bare `]` or `}` at top level without a preceding container is rejected
-//     as unexpected (RON has no bare array/object literal at document root
-//     without a wrapper - this matches the Rust ron crate).
+//     as unexpected. A complete `[...]` or `{...}` literal at document root is
+//     ACCEPTED as the root value (the ron crate does the same) - only a stray
+//     closer is an error; the parenthetical in the sentence above refers to the
+//     closer, not to root containers (wave 105 probe sw117 pinned both).
+//   - Byte strings keep only their TEXT: b"abc" and br##"xy"## decode to the
+//     STRING "abc"/"xy" (not BINARY), and the encoder writes them back as plain
+//     "..." text strings, so the b-prefix distinction does not survive a
+//     round-trip (probe sw115/117; byte values that are not valid UTF-8 are
+//     still preserved byte-for-byte inside the STRING).
 //
 //   Depth: toRON() returns std::string with no error channel, so a tree nested
 //   deeper than MAX_NESTING_DEPTH (reachable via setByPointer, which does not
