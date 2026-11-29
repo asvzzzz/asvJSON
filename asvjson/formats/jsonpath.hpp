@@ -33,8 +33,16 @@
 //     isValidPath (the filter's query-path grammar has no descendant-segment)
 //     and select nothing through query(). Not supporting it is a deliberate
 //     simplification of the single-value filter evaluator described below.
-//   - Filter comparisons are exact for int64 operands; an empty/nothing operand
-//     yields false for every operator except == where both sides must be empty.
+//   - Filter comparisons are exact for int64 operands. Empty/Nothing operand
+//     rules follow RFC 9535 2.3.5.2.2: `==` holds only when BOTH sides are
+//     empty, `<` never holds, and the rest are defined from those two -
+//     `!=` is true when exactly one side is empty (both empty -> false),
+//     `<=`/`>=` are TRUE when both sides are empty (== implies <=), false
+//     when exactly one is. Between two NON-empty operands `<=`/`>=` fall back
+//     on equality when there is no ordering (true <= true, $.obj <= $.obj
+//     -> true; 1 >= $.arr -> false), while `<`/`>` need a number-number or
+//     string-string pair. The same equality fallback applies to mixed types
+//     (13 != '13' is true, 'a' <= 'b' is a string ordering).
 //   - A bare query in a filter is an existence test: true iff it selects at
 //     least one node; the selected node's value is irrelevant (null/false/{}).
 //     `!` may precede any basic-expr, i.e. both a paren-expr and a test-expr
@@ -709,33 +717,47 @@ inline bool jpCmpForFilter(const asvJSONValue* lhs, const asvJSONValue* rhs,
   bool lEmpty = lhs == nullptr;
   bool rEmpty = rhs == nullptr;
   if (lEmpty || rEmpty) {
+    // With an empty/Nothing operand: == holds iff BOTH sides are empty and <
+    // never holds. The other four are defined from those two ("a <= b" <=>
+    // "a < b || a == b", "a > b" <=> "b < a"), so BOTH-empty makes <= and >=
+    // true as well (Table 11: "$.absent1 <= $.absent2" -> true), while exactly
+    // one empty gives == false and != true.
+    bool eq = lEmpty && rEmpty;
     switch (op) {
-      case TokType::EQ: return lEmpty && rEmpty;
-      case TokType::NE: return !(lEmpty && rEmpty);
-      case TokType::LT:
+      case TokType::EQ: return eq;
+      case TokType::NE: return !eq;
       case TokType::LE:
-      case TokType::GT:
-      case TokType::GE: return false;
+      case TokType::GE: return eq;
+      case TokType::LT:
+      case TokType::GT: return false;
       default: return false;
     }
   }
-  switch (op) {
-    case TokType::EQ: return jpDeepEq(lhs, rhs);
-    case TokType::NE: return !jpDeepEq(lhs, rhs);
-    default: break;
-  }
+  bool eq = jpDeepEq(lhs, rhs);
+  if (op == TokType::EQ) return eq;
+  if (op == TokType::NE) return !eq;
   bool lNum = (lhs->type == asvJSONValue::INT || lhs->type == asvJSONValue::DOUBLE);
   bool rNum = (rhs->type == asvJSONValue::INT || rhs->type == asvJSONValue::DOUBLE);
   bool lStr = lhs->type == asvJSONValue::STRING;
   bool rStr = rhs->type == asvJSONValue::STRING;
-  if (!((lNum && rNum) || (lStr && rStr))) return false;
-  int c = (lNum && rNum) ? jpNumCmp(lhs, rhs)
-                         : (lhs->str_data < rhs->str_data ? -1 : (lhs->str_data > rhs->str_data ? 1 : 0));
+  // "< yields true iff both sides are numbers or both are strings and satisfy
+  // it" (2.3.5.2.2); every other pair has no ordering at all. <= / >= still
+  // fall back on equality, because "== implies <=" (Table 11: `true <= true`
+  // and `$.obj <= $.obj` are both true, `1 >= $.arr` false).
+  bool lt = false, gt = false;
+  if ((lNum && rNum) || (lStr && rStr)) {
+    int c = (lNum && rNum)
+                ? jpNumCmp(lhs, rhs)
+                : (lhs->str_data < rhs->str_data ? -1
+                                                 : (lhs->str_data > rhs->str_data ? 1 : 0));
+    lt = c < 0;
+    gt = c > 0;
+  }
   switch (op) {
-    case TokType::LT: return c < 0;
-    case TokType::GT: return c > 0;
-    case TokType::LE: return c <= 0;
-    case TokType::GE: return c >= 0;
+    case TokType::LT: return lt;
+    case TokType::GT: return gt;
+    case TokType::LE: return lt || eq;
+    case TokType::GE: return gt || eq;
     default: return false;
   }
 }

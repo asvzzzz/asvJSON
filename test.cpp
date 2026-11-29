@@ -38777,6 +38777,168 @@ TEST(testJSONPathSpecFixes) {
 	}
 }
 
+// RFC 9535 2.3.5.2.2 comparison semantics (empty/Nothing operands and the
+// equality fallback for `<=`/`>=`). Pre-fix jpCmpForFilter grouped LT/LE/GT/GE
+// to `false` whenever either side was empty, and short-circuited the whole
+// ordering group to `false` for operands that are not both numbers/strings -
+// so the RFC's own Table 11 rows `$.absent1 <= $.absent2` (true, "== implies <="),
+// `$.obj <= $.obj`, `true <= true` and `null <= null` all came back false.
+// The header note claiming "an empty operand yields false for every operator
+// except ==" was equally wrong for `!=` (one-empty != is true).
+TEST(testJSONPathFilterDifferential) {
+	asvJSON doc;
+	ASSERT(doc.parse(std::string_view(R"([{"obj":{"x":"y"},"arr":[2,3]}])")));
+	// Rows are written with @-relative operands (the single-element doc makes
+	// `$(...)` == one match iff the row's verdict is true).
+	struct Row { const char* body; bool want; };
+	static const Row rows[] = {
+		// both sides empty: == is true, so <= / >= are true too
+		{"@.absent1 == @.absent2", true},
+		{"@.absent1 <= @.absent2", true},
+		{"@.absent1 >= @.absent2", true},
+		{"@.absent1 < @.absent2", false},
+		{"@.absent1 > @.absent2", false},
+		{"@.absent1 != @.absent2", false},
+		// exactly one side empty
+		{"@.absent == 'g'", false},
+		{"@.absent != 'g'", true},
+		{"@.absent <= 'g'", false},
+		{"@.absent >= 'g'", false},
+		{"@.missing <= null", false},   // existing pinned row: one-empty stays false
+		// both non-empty, orderable
+		{"1 <= 2", true},
+		{"1 > 2", false},
+		{"1 >= 2", false},
+		{"'a' <= 'b'", true},
+		{"'a' > 'b'", false},
+		// mixed types: no ordering, but equality still decides <= / >=
+		{"13 == '13'", false},
+		{"13 != '13'", true},
+		{"13 <= '13'", false},
+		{"13 >= '13'", false},
+		{"@.obj == @.arr", false},
+		{"@.obj != @.arr", true},
+		{"@.obj == @.obj", true},
+		{"@.obj != @.obj", false},
+		{"@.arr == @.arr", true},
+		{"@.arr != @.arr", false},
+		{"@.obj == 17", false},
+		{"@.obj != 17", true},
+		// equal-but-unorderable pairs: == implies <=, < and > stay false
+		{"@.obj <= @.arr", false},
+		{"@.obj < @.arr", false},
+		{"@.obj <= @.obj", true},
+		{"@.obj >= @.obj", true},
+		{"@.arr <= @.arr", true},
+		{"@.arr >= @.arr", true},
+		{"1 <= @.arr", false},
+		{"1 >= @.arr", false},
+		{"1 > @.arr", false},
+		{"1 < @.arr", false},
+		{"true <= true", true},
+		{"true > true", false},
+		{"false <= false", true},
+		{"null == null", true},
+		{"null <= null", true},
+		{"null >= null", true},
+		{"@.obj <= 17", false},
+		{"17 <= @.obj", false},
+	};
+	const int n = int(sizeof(rows) / sizeof(rows[0]));
+	for (int i = 0; i < n; ++i) {
+		std::string path = std::string("$[?(") + rows[i].body + ")]";
+		ASSERT(asvJSON::isValidPath(path));
+		size_t got = doc.query(path).size();
+		bool actual = (got > 0);
+		if (actual != rows[i].want) {
+			fprintf(stderr, "  row %s: want=%s got=%s\n", path.c_str(),
+			        rows[i].want ? "true" : "false", actual ? "true" : "false");
+		}
+		ASSERT_EQ(actual, rows[i].want);
+	}
+	// The same rules must hold element-wise over a heterogeneous array, so a
+	// local reference evaluator (eq = deep, lt = numbers/strings only) can be
+	// checked against the library on every op / operand-shape combination.
+	{
+		asvJSON d2;
+		ASSERT(d2.parse(std::string_view(
+			R"([1,"1",1.0,true,false,null,[],[1],{"x":1},{"x":1},"",  "a","b",{}])")));
+		auto* root = d2.getRoot();
+		ASSERT(root && root->type == asvJSONValue::ARRAY && root->arr);
+		std::vector<const asvJSONValue*> els;
+		for (auto& e : *root->arr) els.push_back(e.get());
+		auto isNum = [](const asvJSONValue* p) {
+			return p && (p->type == asvJSONValue::INT || p->type == asvJSONValue::DOUBLE);
+		};
+		auto numv = [](const asvJSONValue* p) {
+			return p->type == asvJSONValue::INT ? double(p->num) : p->dbl;
+		};
+		std::function<bool(const asvJSONValue*, const asvJSONValue*, int)> refEq =
+			[&](const asvJSONValue* x, const asvJSONValue* y, int depth) -> bool {
+			if (!x || !y || depth > 8) return (x == y);
+			if (isNum(x) && isNum(y)) return numv(x) == numv(y);
+			if (x->type != y->type) return false;
+			if (x->type == asvJSONValue::NULL_VAL) return true;
+			if (x->type == asvJSONValue::BOOL_VAL) return x->flag == y->flag;
+			if (x->type == asvJSONValue::STRING) return x->str_data == y->str_data;
+			if (x->type == asvJSONValue::ARRAY) {
+				if (!x->arr || !y->arr || x->arr->size() != y->arr->size()) return false;
+				for (size_t k = 0; k < x->arr->size(); ++k)
+					if (!refEq((*x->arr)[k].get(), (*y->arr)[k].get(), depth + 1)) return false;
+				return true;
+			}
+			if (x->type == asvJSONValue::OBJECT) {
+				if (!x->obj || !y->obj || x->obj->size() != y->obj->size()) return false;
+				for (auto& kv : *x->obj) {
+					auto it = y->obj->find(kv.first);
+					if (it == y->obj->end()) return false;
+					if (!refEq(kv.second.get(), it->second.get(), depth + 1)) return false;
+				}
+				return true;
+			}
+			return false;
+		};
+		auto refLt = [&](const asvJSONValue* a, const asvJSONValue* b) {
+			if (!a || !b) return false;
+			if (isNum(a) && isNum(b)) return numv(a) < numv(b);
+			if (a->type == asvJSONValue::STRING && b->type == asvJSONValue::STRING)
+				return a->str_data < b->str_data;
+			return false;
+		};
+		// Mini-differential: every ordered pair of the 14 elements placed as
+		// `{"l":<a>,"r":<b>}` inside a one-element document, then the filter
+		// `@.l <op> @.r` for all six ops, against the RFC rule
+		// (`==` deep-equality, `<` needs numbers or strings, `<=`/`>=`
+		// fall back on equality).
+		const char* ops[6] = {"==", "!=", "<", "<=", ">", ">="};
+		for (size_t i = 0; i < els.size(); ++i) {
+			std::string lt, rt;
+			d2.getRootArray()->get(int(i))->serialize(lt);
+			for (size_t j = 0; j < els.size(); ++j) {
+				rt.clear();
+				d2.getRootArray()->get(int(j))->serialize(rt);
+				bool eq = refEq(els[i], els[j], 0);
+				bool lt2 = refLt(els[i], els[j]);
+				bool gt = refLt(els[j], els[i]);
+				bool want[6] = {eq, !eq, lt2, lt2 || eq, gt, gt || eq};
+				asvJSON one;
+				std::string js = "[{\"l\":" + lt + ",\"r\":" + rt + "}]";
+				ASSERT(one.parse(std::string_view(js)));
+				for (int oi = 0; oi < 6; ++oi) {
+					std::string p = std::string("$[?(@.l ") + ops[oi] + " @.r)]";
+					ASSERT(asvJSON::isValidPath(p));
+					bool actual = one.query(p).size() > 0;
+					if (actual != want[oi]) {
+						fprintf(stderr, "  pair %zu/%zu op %s: want=%d got=%d\n", i, j,
+						        ops[oi], int(want[oi]), int(actual));
+					}
+					ASSERT_EQ(actual, want[oi]);
+				}
+			}
+		}
+	}
+}
+
 // B1 fix: query() must rollback partial results when a filter contains a syntax
 // error (syntax that isValidPath rejects). Previously parseNot returned false on
 // double-NOT and negate+sawCmp without distinguishing from semantic non-match,
@@ -46653,6 +46815,7 @@ RUN(testSchemaJsonPointerRefs);
 	RUN(testJSONPathValidator);
 	RUN(testJSONPathSpecFixes);
 	RUN(testJSONPathSpecMatrix);
+	RUN(testJSONPathFilterDifferential);
 	RUN(testJSONPathSyntaxErrorRollback);
 
 	std::cout << "\n--- JSON SAX Parser Tests ---\n";
