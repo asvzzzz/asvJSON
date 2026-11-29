@@ -6,6 +6,13 @@
 //   d float32, D float64, H high-precision number (string payload),
 //   C char (1 byte), S string, '[' array (with optional $type / #count),
 //   '{' object (keys are bare length-prefixed strings, no S marker).
+//   The legacy draft-5 '(' / type-open form is NOT accepted (it was already
+//   gone from the 0.9.1 marker set the rest of this module follows); the
+//   counted forms are `[#<n>` / `{#<n>`, and `$` requires an explicit `#`.
+//   H is read in its LENGTH-PREFIXED form (like S, matching the modern
+//   drafts and py-ubjson); the old 0.9.1 "number string terminated by a
+//   non-digit" spelling fails with "invalid length type marker" instead of
+//   being sniffed (wave 106 probe sw122).
 //
 // Encoding maps asvJSON types onto the JSON-compatible subset:
 //   BOOL    -> T/F           NULL -> Z
@@ -126,10 +133,11 @@ inline void ubjWriteLen(int64_t n, std::vector<uint8_t>& out) {
 
 inline void ubjEncode(const asvJSONValue* v, std::vector<uint8_t>& out, int depth = 0) {
   using T = asvJSONValue::Type;
-  // Depth guard mirrors ubjParseValue's entry check (depth > MAX throws),
-  // incremented per child on both sides: a programmatically built tree is
-  // not bounded by MAX_NESTING_DEPTH and the encoder recursion overflowed
-  // the stack.
+  // Entry-level stack fuse; the CONTAINER cap itself sits at the ARRAY/OBJECT
+  // creation sites below (exactly 48 container levels, wave 102 parity with
+  // the decoder and core parse()). A programmatically built tree is not
+  // bounded by MAX_NESTING_DEPTH and the encoder recursion overflowed the
+  // stack without this.
   if (depth > static_cast<int>(asvJSONValue::MAX_NESTING_DEPTH))
     throw asvJSONError("UBJSON: nesting too deep");
   switch (v->type) {
@@ -222,12 +230,21 @@ inline void ubjEncode(const asvJSONValue* v, std::vector<uint8_t>& out, int dept
       out.insert(out.end(), v->str_data.begin(), v->str_data.end());
       break;
     case T::ARRAY: {
+      // Creation-site cap mirrors the decoder (wave 102): exactly 48 container
+      // levels encode, the 49th throws instead of emitting a document the
+      // decoder rejects. Scalars (and the BINARY/OBJECTID/EXTENSION leaf
+      // forms) stay unguarded - the leaf of a legal 48-level chain renders at
+      // depth 48 on both sides.
+      if (depth >= static_cast<int>(asvJSONValue::MAX_NESTING_DEPTH))
+        throw asvJSONError("UBJSON: nesting too deep");
       out.push_back('[');
       for (const auto& e : *v->arr) ubjEncode(e.get(), out, depth + 1);
       out.push_back(']');
       break;
     }
     case T::OBJECT: {
+      if (depth >= static_cast<int>(asvJSONValue::MAX_NESTING_DEPTH))
+        throw asvJSONError("UBJSON: nesting too deep");
       out.push_back('{');
       for (const auto& [k, val] : *v->obj) {
         ubjWriteLen(static_cast<int64_t>(k.size()), out);
@@ -436,6 +453,21 @@ inline std::unique_ptr<asvJSONValue> ubjParseValue(const uint8_t* data, size_t& 
   char m = static_cast<char>(data[pos++]);
 
   if (m == '[') {
+    // Creation-site depth cap (the wave-102 rule): an ARRAY node entered at
+    // depth >= MAX would be the 49th container level - core parse() caps trees
+    // at exactly 48 and serialize() null-degrades anything deeper, so such a
+    // tree is not representable. The entry guard above is only a stack fuse:
+    // with an EMPTY innermost container no element ever arrives at depth 49,
+    // so `[[[...]]]` x49 used to parse while parse() rejected the same wire.
+    // EXEMPT: the binary-data form [$U#<len> produces a BINARY LEAF, not a
+    // container - its payload is raw bytes (can never nest), and the encoder
+    // writes it at ANY legal depth: charging it would reject the encoder's own
+    // 48-container chain with a BINARY leaf (the "scalars render at any
+    // depth" rule, wave 47).
+    const bool binaryForm = pos + 2 < dataLen && data[pos] == '$' &&
+                            data[pos + 1] == 'U' && data[pos + 2] == '#';
+    if (!binaryForm && depth >= static_cast<int>(asvJSONValue::MAX_NESTING_DEPTH))
+      throw asvJSONError("UBJSON: nesting too deep");
     auto arr = asvJSONValue::makeArray();
     if (!arr) throw asvJSONError("UBJSON: array alloc failed");
     // Typed container: `[$<type>#<count>` + bare values (no end marker).
@@ -532,6 +564,11 @@ inline std::unique_ptr<asvJSONValue> ubjParseValue(const uint8_t* data, size_t& 
   }
 
   if (m == '{') {
+    // Creation-site depth cap, same rule as the array branch (wave 102). No
+    // binary-style exemption exists on the object side: every object form,
+    // including `{$<type>#<n>`, builds a real OBJECT container.
+    if (depth >= static_cast<int>(asvJSONValue::MAX_NESTING_DEPTH))
+      throw asvJSONError("UBJSON: nesting too deep");
     auto obj = asvJSONValue::makeObject();
     if (!obj) throw asvJSONError("UBJSON: object alloc failed");
     // Typed object: `{$<type>#<count>` + keys (+ bare values unless the type

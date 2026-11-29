@@ -13683,6 +13683,133 @@ TEST(testBencodeDepthParity) {
   }
 }
 
+TEST(testUBJSONFeatureMatrix) {
+  // Wave 106 axis 7 (probe sw122): the UBJSON spec walked end-to-end. One
+  // REAL depth defect fixed: the container guard sat at function ENTRY
+  // (depth > MAX), so `[[[...]]]` x49 with an EMPTY innermost parsed fine -
+  // 49 container levels, more than core parse() can ever produce (48), and
+  // serialize() null-degrades such a tree. Guards now sit at the CONTAINER
+  // CREATION sites on both sides (wave 102 rule), with the [$U# binary form
+  // exempt (it produces a leaf, not a container).
+  {
+    asvJSON j;
+    // Length-prefixed H (draft-12 spelling) is a STRING; the old 0.9.1
+    // terminator form is a named reject. Legacy '(' containers: unknown
+    // marker (the 0.9.1 marker set this module follows has none).
+    std::string hpref = std::string("H") + 'i' + static_cast<char>(4) + "12.5";
+    ASSERT(j.fromUBJSON(hpref));
+    ASSERT(j.getRoot()->type == asvJSONValue::STRING);
+    ASSERT_EQ(j.getRoot()->getStringView(), std::string_view("12.5"));
+    asvJSON bad;
+    ASSERT(!bad.fromUBJSON(std::string("H12.5", 5)));         // 0.9.1 terminator form
+    ASSERT(!bad.fromUBJSON(std::string("(") + 'i' + static_cast<char>(3) + "TFZ"));
+    ASSERT(bad.getLastError().find("unknown marker") != std::string::npos);
+  }
+  {
+    // No-ops: skipped in untyped containers and around the document, but a
+    // value slot never accepts one; a counted array of only no-ops stays
+    // unterminated (deliberate spec reading, wave 88/97).
+    asvJSON j, bad;
+    ASSERT(j.fromUBJSON(std::string("N") + 'i' + static_cast<char>(5) + "N"));
+    ASSERT(j.getRoot()->getInt() == 5);
+    ASSERT(j.fromUBJSON(std::string("[") + "N" + 'i' + static_cast<char>(1) + "N" + "]"));
+    ASSERT(j.getRoot()->size() == 1);
+    ASSERT(!bad.fromUBJSON(std::string("{") + 'i' + static_cast<char>(1) + "a" + "N" + "}")); // N in value slot
+    ASSERT(!bad.fromUBJSON(std::string("[#") + 'i' + static_cast<char>(3) + "NNN")); // no slot consumed
+    // Typed forms (wave 97 re-pin): $Z#n = n nulls, $N#n = EMPTY array,
+    // {$N#n} nulls every value.
+    ASSERT(j.fromUBJSON(std::string("[$Z#") + 'i' + static_cast<char>(2)));
+    ASSERT(j.getRoot()->size() == 2);
+    ASSERT(j.fromUBJSON(std::string("[$N#") + 'i' + static_cast<char>(2)));
+    ASSERT(j.getRoot()->size() == 0);
+    ASSERT(j.fromUBJSON(std::string("{$N#") + 'i' + static_cast<char>(1)
+                       + 'i' + static_cast<char>(1) + 'b'));
+    ASSERT(j.getRoot()->get("b")->type == asvJSONValue::NULL_VAL);
+    ASSERT(!bad.fromUBJSON(std::string("[$i", 3)));               // $ requires #
+  }
+  {
+    // THE FIX - decoder depth parity with core parse(): exactly 48 container
+    // levels, EMPTY innermost included (the entry-guard era accepted 49).
+    auto chain = [](int n, bool leaf) {
+      std::string s(n, '[');
+      if (leaf) { s += 'i'; s += static_cast<char>(1); }
+      s.append(static_cast<size_t>(n), ']');
+      return s;
+    };
+    asvJSON j;
+    ASSERT(j.fromUBJSON(chain(48, false)));
+    ASSERT(j.fromUBJSON(chain(48, true)));
+    asvJSON bad;
+    ASSERT(!bad.fromUBJSON(chain(49, false)));
+    ASSERT_EQ(bad.getLastError(), std::string("UBJSON: nesting too deep"));
+    ASSERT(!bad.fromUBJSON(chain(49, true)));
+    // A BINARY leaf at the end of a legal chain is NOT a 49th container
+    // ([$U# produces a leaf): 48 arrays + binary element parses and is a
+    // byte fixed point through toUBJSON.
+    std::string w(48, '[');
+    w += std::string("[$U#") + 'i' + static_cast<char>(2) + "AB";
+    w.append(48, ']');
+    asvJSON b;
+    ASSERT(b.fromUBJSON(w));
+    std::vector<uint8_t> e = b.toUBJSON();
+    ASSERT_EQ(std::string(e.begin(), e.end()), w);
+    // Encoder side throws at the same boundary (never emits what the decoder
+    // rejects - wave 53 rule), both for an empty and a leaf-capped chain.
+    for (int n : {49, 2000}) {
+      std::unique_ptr<asvJSONValue> cur = asvJSONValue::makeArray();
+      for (int i = 0; i < n - 1 && cur; ++i) {
+        auto a = asvJSONValue::makeArray();
+        a->arr->push_back(std::move(cur));
+        cur = std::move(a);
+      }
+      asvJSON deep;
+      deep.setRoot(std::move(cur));
+      bool threw = false;
+      try { deep.toUBJSON(); } catch (const asvJSONError& ex) {
+        threw = true;
+        ASSERT_EQ(ex.what(), std::string("UBJSON: nesting too deep"));
+      }
+      ASSERT(threw);
+    }
+    // 48 containers + BINARY leaf: encodes and re-decodes.
+    std::unique_ptr<asvJSONValue> bin =
+        asvJSONValue::makeBinary(reinterpret_cast<const uint8_t*>("AB"), 2);
+    for (int i = 0; i < 48 && bin; ++i) {
+      auto a = asvJSONValue::makeArray();
+      a->arr->push_back(std::move(bin));
+      bin = std::move(a);
+    }
+    asvJSON ok48;
+    ok48.setRoot(std::move(bin));
+    std::vector<uint8_t> e48 = ok48.toUBJSON();
+    asvJSON back;
+    ASSERT(back.fromUBJSON(e48.data(), e48.size()));
+    ASSERT(*ok48.getRoot() == *back.getRoot());
+  }
+  {
+    // Special-type spellings (documented degradations, pinned end-to-end):
+    // DATETIME -> D (DOUBLE), TIMESTAMP -> integer, OBJECTID/EXTENSION ->
+    // typed uint8 (BINARY), REGEX -> STRING, CUSTOM_TAG -> Z. STRING "5"
+    // stays STRING through the round-trip (unlike bencode, types of text
+    // are kept; only the typed specials lose their identity).
+    asvJSON j;
+    ASSERT(j.parse("\"2024-01-01T00:00:00Z\""));
+    ASSERT(j.getRoot()->type == asvJSONValue::DATETIME);
+    std::vector<uint8_t> e = j.toUBJSON();
+    asvJSON k;
+    ASSERT(k.fromUBJSON(e.data(), e.size()));
+    ASSERT(k.getRoot()->type == asvJSONValue::DOUBLE);      // documented loss
+    ASSERT(j.parse("5"));                                    // INT
+    e = j.toUBJSON();
+    ASSERT(k.fromUBJSON(e.data(), e.size()));
+    ASSERT(k.getRoot()->type == asvJSONValue::INT);
+    ASSERT(j.parse("{\"$customTag\":{\"name\":\"u\",\"value\":5}}"));
+    e = j.toUBJSON();
+    ASSERT(k.fromUBJSON(e.data(), e.size()));
+    ASSERT(k.getRoot()->type == asvJSONValue::NULL_VAL);     // CUSTOM_TAG -> Z
+  }
+}
+
 TEST(testUBJSONTypedMatrix) {
   // Probe sw94: typed containers carry BARE payload elements (no per-element
   // marker): scalar-typed bytes ARE values (0xFF int8 = -1), $Z#n is an ARRAY
@@ -45706,6 +45833,7 @@ RUN(testCrossFormatSelfConsistency);
 RUN(testBencodeDepthParity);
 	RUN(testBencodeFeatureMatrix);
 RUN(testUBJSONTypedMatrix);
+	RUN(testUBJSONFeatureMatrix);
 RUN(testPointerLenientTilde);
 RUN(testYamlTaggedFoldAndRecursionBudget);
 RUN(testSaxEntryContracts);
