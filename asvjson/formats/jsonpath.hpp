@@ -43,6 +43,14 @@
 //     -> true; 1 >= $.arr -> false), while `<`/`>` need a number-number or
 //     string-string pair. The same equality fallback applies to mixed types
 //     (13 != '13' is true, 'a' <= 'b' is a string ordering).
+//   - The library's identity flags (wave 61) are part of filter equality: a
+//     raw_number STRING (an out-of-range / over-precise numeric LITERAL in
+//     the document) never equals a quoted filter string of the same text, is
+//     never ordered against anything, and a yaml_set object never equals a
+//     plain object with the same members. Filter literals are never flag-
+//     bearing, so such nodes match only node-to-node (@.v == @.v) or through
+//     existence. (RFC 9535 2.3.5.1 leaves unrepresentable number literals
+//     implementation-defined; this library stores them as raw STRINGs.)
 //   - A bare query in a filter is an existence test: true iff it selects at
 //     least one node; the selected node's value is irrelevant (null/false/{}).
 //     `!` may precede any basic-expr, i.e. both a paren-expr and a test-expr
@@ -676,7 +684,14 @@ inline int jpCompare(const asvJSONValue* a, const asvJSONValue* b) {
 inline bool jpDeepEqImpl(const asvJSONValue* x, const asvJSONValue* y);
 
 // RFC 9535 deep equality: numbers compare by value (1 == 1.0), structurally
-// equal arrays and objects compare equal.
+// equal arrays and objects compare equal. The library's IDENTITY FLAGS are
+// part of equality here too (wave 61 rule, same as core valuesEqual and the
+// applyPatch "test"): a raw_number STRING (an out-of-range numeric LITERAL -
+// a NUMBER in the document) is never equal to a quoted string of the same
+// text, and a yaml_set object is never equal to a plain object with the same
+// members. A filter scalar literal is never flag-bearing, so it can only
+// match ordinary value nodes; a raw literal is matched through node-to-node
+// comparison (@.v == @.v) or existence, never through its text.
 inline bool jpDeepEq(const asvJSONValue* a, const asvJSONValue* b) {
   if (!a || !b) return a == b;
   return jpDeepEqImpl(a, b);
@@ -690,7 +705,7 @@ inline bool jpDeepEqImpl(const asvJSONValue* x, const asvJSONValue* y) {
   bool yNum = (y->type == asvJSONValue::INT || y->type == asvJSONValue::DOUBLE);
   if (xNum && yNum) return jpNumCmp(x, y) == 0;
   if (x->type == asvJSONValue::STRING && y->type == asvJSONValue::STRING)
-    return x->str_data == y->str_data;
+    return x->raw_number == y->raw_number && x->str_data == y->str_data;
   if (x->type == asvJSONValue::ARRAY && y->type == asvJSONValue::ARRAY && x->arr && y->arr) {
     if (x->arr->size() != y->arr->size()) return false;
     for (size_t i = 0; i < x->arr->size(); ++i) {
@@ -699,6 +714,7 @@ inline bool jpDeepEqImpl(const asvJSONValue* x, const asvJSONValue* y) {
     return true;
   }
   if (x->type == asvJSONValue::OBJECT && y->type == asvJSONValue::OBJECT && x->obj && y->obj) {
+    if (x->yaml_set != y->yaml_set) return false;
     if (x->obj->size() != y->obj->size()) return false;
     for (auto& kv : *x->obj) {
       auto it = y->obj->find(kv.first);
@@ -745,7 +761,10 @@ inline bool jpCmpForFilter(const asvJSONValue* lhs, const asvJSONValue* rhs,
   // fall back on equality, because "== implies <=" (Table 11: `true <= true`
   // and `$.obj <= $.obj` are both true, `1 >= $.arr` false).
   bool lt = false, gt = false;
-  if ((lNum && rNum) || (lStr && rStr)) {
+  // raw_number STRINGs are NOT ordered by text (they are numeric literals in
+  // the document: text order would rank "9" below "10"). They pair only
+  // through equality; every other combination has no ordering at all.
+  if ((lNum && rNum) || (lStr && rStr && !lhs->raw_number && !rhs->raw_number)) {
     int c = (lNum && rNum)
                 ? jpNumCmp(lhs, rhs)
                 : (lhs->str_data < rhs->str_data ? -1

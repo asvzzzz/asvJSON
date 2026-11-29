@@ -39958,6 +39958,58 @@ TEST(testSetTransportMatrix) {
   }
 }
 
+TEST(testJSONPathIdentityFlagFilters) {
+	// The filter equality backend must honor the library's identity flags
+	// (wave 61): a raw_number STRING is not a quoted string of the same text,
+	// is not orderable, and a yaml_set object is not its plain member map.
+	// Filter literals are never flag-bearing, so they match only ordinary
+	// value nodes; raw/set nodes match node-to-node or through existence.
+	struct Row { const char* doc; const char* path; size_t want; };
+	static const Row rows[] = {
+		// int64-overflow literal typed as STRING+raw_number by parse()
+		{R"([{"v":18446744073709551615}])", "$[?@.v == 18446744073709551615]", 0},
+		{R"([{"v":18446744073709551615}])", "$[?@.v == \"18446744073709551615\"]", 0},
+		{R"([{"v":18446744073709551615}])", "$[?@.v != \"18446744073709551615\"]", 1},
+		{R"([{"v":18446744073709551615,"w":18446744073709551615}])", "$[?@.v == @.w]", 1},
+		{R"([{"v":18446744073709551615}])", "$[?@.v <= @.v]", 1},
+		{R"([{"v":18446744073709551615}])", "$[?@.v < \"zzz\"]", 0},  // raw is not text-ordered
+		{R"([{"v":18446744073709551615}])", "$[?@.v]", 1},            // existence works
+		// an ordinary STRING with the same text keeps matching the literal
+		{R"([{"v":"18446744073709551615"}])", "$[?@.v == \"18446744073709551615\"]", 1},
+		// over-precise decimal is raw too (wave 63)
+		{R"([{"v":0.428571428571428554}])", "$[?@.v == 0.428571428571428554]", 0},
+		{R"([{"v":0.428571428571428554}])", "$[?@.v == \"0.428571428571428554\"]", 0},
+		// number normalization stays (RFC 9535): INT vs equal DOUBLE literal
+		{R"([{"v":1}])", "$[?@.v == 1.0]", 1},
+		{R"([{"v":1.0}])", "$[?@.v == 1]", 1},
+		// yaml_set vs the plain object of its own internal member shape
+		{R"([{"a":{"$set":["x","y"]},"b":{"$set":["x","y"]}}])", "$[?@.a == @.b]", 1},
+		{R"([{"a":{"$set":["x","y"]},"p":{"x":null,"y":null}}])", "$[?@.a == @.p]", 0},
+		{R"([{"p":{"x":null,"y":null},"q":{"x":null,"y":null}}])", "$[?@.p == @.q]", 1},
+		// plain-string ordering untouched
+		{R"([{"s":"a","t":"b"}])", "$[?@.s <= @.t]", 1},
+	};
+	for (const auto& r : rows) {
+		asvJSON doc;
+		ASSERT(doc.parse(std::string_view(r.doc)));
+		ASSERT_EQ(doc.query(r.path).size(), r.want);
+	}
+	// the flags must actually be present, or the rows above judge nothing
+	{
+		asvJSON doc;
+		ASSERT(doc.parse(std::string_view(R"({"v":18446744073709551615,"d":0.428571428571428554})")));
+		const asvJSONValue* v = doc.getRoot()->get("v");
+		ASSERT(v && v->type == asvJSONValue::STRING && v->raw_number);
+		v = doc.getRoot()->get("d");
+		ASSERT(v && v->type == asvJSONValue::STRING && v->raw_number);
+	}
+	{
+		asvJSON doc;
+		ASSERT(doc.parse(std::string_view(R"({"a":{"$set":["x","y"]}})")));
+		ASSERT(doc.getRoot()->get("a")->yaml_set);
+	}
+}
+
 TEST(testJSONPathFilterDifferential) {
 	asvJSON doc;
 	ASSERT(doc.parse(std::string_view(R"([{"obj":{"x":"y"},"arr":[2,3]}])")));
@@ -47988,6 +48040,7 @@ RUN(testSchemaJsonPointerRefs);
 	RUN(testJSONPathValidator);
 	RUN(testJSONPathSpecFixes);
 	RUN(testJSONPathSpecMatrix);
+	RUN(testJSONPathIdentityFlagFilters);
 	RUN(testJSONPathFilterDifferential);
 	RUN(testSetTransportMatrix);
 	RUN(testADEEncoderMatrix);
