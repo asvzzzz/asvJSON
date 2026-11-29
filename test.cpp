@@ -39220,6 +39220,106 @@ TEST(testFloat32TransportMatrix) {
   }
 }
 
+TEST(testCppCommentTransportNoGrowth) {
+  // toCpp() used to write a node's comments at TWO sites: at the struct
+  // definition header AND at the member line (the node is both the struct's
+  // comment source and the field's src). The reader re-binds a field's comments
+  // to the field VALUE, so the header copy landed on the struct's FIRST field -
+  // and the next round emitted that comment twice again. The comment text
+  // multiplied once per round: the generated file grew without bound, and
+  // enc(dec(enc(t))) != enc(t) at every round (probe sw139). The generator now
+  // writes a node's comments at the field line only; the struct-header copies
+  // are kept for a node that is not reached as a field value (the root struct,
+  // or an array element's struct).
+  auto count = [](const std::string& s, const std::string& sub) {
+    size_t n = 0, p = 0;
+    while ((p = s.find(sub, p)) != std::string::npos) { ++n; p += sub.size(); }
+    return (int)n;
+  };
+  int label = 0;
+  std::vector<std::string> tags;
+  std::function<void(asvJSONValue*)> attach = [&](asvJSONValue* v) {
+    if (!v) return;
+    if (!v->comments) v->comments = std::unique_ptr<Comments>(new Comments());
+    std::string d = std::to_string(label++);
+    tags.push_back(d);
+    Comment l; l.text = "LEAD" + d; v->comments->leading.push_back(l);
+    Comment t; t.text = "TRAIL" + d; v->comments->trailing.push_back(t);
+    if (v->type == asvJSONValue::OBJECT && v->obj)
+      for (auto& [k, val] : *v->obj) attach(val.get());
+    else if (v->type == asvJSONValue::ARRAY && v->arr)
+      for (auto& e : *v->arr) attach(e.get());
+  };
+  const char* CORPUS[] = {
+    R"({"a":1,"b":"x"})",
+    R"({"o":{"p":{"q":1}}})",
+    R"({"items":[{"id":1,"n":"a"},{"id":2,"n":"b"}]})",
+    R"({"xs":[1,2,3]})",
+    R"({"m":{"xs":[1,2],"inner":{"z":1}}})",
+  };
+  for (const char* src : CORPUS) {
+    asvJSON j;
+    ASSERT_MSG(j.parse(std::string_view(src)), src);
+    tags.clear();
+    attach(j.getRoot());
+    std::string e1 = j.toCpp();
+    // no single comment text is written twice in one document
+    for (auto& tg : tags) {
+      std::string ld = "//LEAD" + tg, td = "//TRAIL" + tg;
+      std::string m = std::string(src) + ": " + ld + " appears " + std::to_string(count(e1, ld)) +
+                      " times in one encode (one node, one comment)";
+      ASSERT_MSG(count(e1, ld) <= 1, m.c_str());
+      std::string m2 = std::string(src) + ": " + td + " appears " + std::to_string(count(e1, td)) +
+                       " times in one encode";
+      ASSERT_MSG(count(e1, td) <= 1, m2.c_str());
+    }
+    asvJSON j1;
+    ASSERT_MSG(j1.fromCpp(e1), src);
+    std::string e2 = j1.toCpp();
+    asvJSON j2;
+    ASSERT_MSG(j2.fromCpp(e2), src);
+    std::string e3 = j2.toCpp();
+    // a struct-header comment re-binds to the first member in the C++ model, so
+    // ONE round of placement normalization is documented - but it must converge,
+    // and never by growing the text.
+    std::string m3 = std::string(src) + ": the comment round trip never reached a fixed point";
+    ASSERT_MSG(e3 == e2, m3.c_str());
+    for (auto& tg : tags) {
+      std::string ld = "//LEAD" + tg, td = "//TRAIL" + tg;
+      std::string m4 = std::string(src) + ": " + ld + " multiplied across rounds";
+      ASSERT_MSG(count(e2, ld) <= count(e1, ld), m4.c_str());
+      std::string m5 = std::string(src) + ": " + td + " multiplied across rounds";
+      ASSERT_MSG(count(e2, td) <= count(e1, td), m5.c_str());
+    }
+    // the VALUES survive every round
+    asvJSON back;
+    ASSERT_MSG(back.fromCpp(e2), src);
+    ASSERT(*back.getRoot() == *j1.getRoot());
+  }
+  // The member-site binding is exact from round 1 for an ordinary member: its
+  // own comments come back on the same member and re-encode byte-identically.
+  {
+    asvJSON j;
+    ASSERT(j.parse(std::string_view(R"({"a":1,"b":2})")));
+    auto* a = j.getRoot()->get("a");
+    if (!a->comments) a->comments = std::unique_ptr<Comments>(new Comments());
+    Comment l; l.text = "note-a"; a->comments->leading.push_back(l);
+    Comment t; t.text = "tail-a"; a->comments->trailing.push_back(t);
+    std::string e1 = j.toCpp();
+    ASSERT(e1.find("//note-a") != std::string::npos);
+    ASSERT(e1.find("int a = 1; //tail-a") != std::string::npos);
+    asvJSON j1;
+    ASSERT(j1.fromCpp(e1));
+    std::string e2 = j1.toCpp();
+    ASSERT_EQ(e2, e1);   // byte fixed point at round 1
+    const asvJSONValue* a1 = j1.getRoot()->get("a");
+    ASSERT(a1 && a1->comments && a1->comments->leading.size() == 1 &&
+           a1->comments->leading[0].text == "note-a" &&
+           a1->comments->trailing.size() == 1 &&
+           a1->comments->trailing[0].text == "tail-a");
+  }
+}
+
 TEST(testADEEncoderMatrix) {
   // Probe sw130 walked the ADE WRITER (the wave-91 matrix pinned the reader):
   // every tree must reach a byte fixed point through
@@ -47623,6 +47723,7 @@ RUN(testSchemaJsonPointerRefs);
 	RUN(testADEEncoderMatrix);
 	RUN(testXmlSvgStringIdentity);
 	RUN(testFloat32TransportMatrix);
+	RUN(testCppCommentTransportNoGrowth);
 	RUN(testOverPreciseLiteralIdentity);
 	RUN(testJSONPathSyntaxErrorRollback);
 

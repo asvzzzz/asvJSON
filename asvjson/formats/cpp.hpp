@@ -28,6 +28,18 @@
 // keeps them. A block comment whose text contains a `*/` terminator is emitted
 // with the terminator broken up (`* /`) - otherwise the comment would end
 // early and the rest of the text would become code.
+// ONE SITE PER NODE (probe sw139): a node reached as a field value has its
+// comments written at the MEMBER line only - that is the site the reader binds
+// back onto the value. Writing them at the struct header as well duplicated
+// every comment, and the duplicate re-bound to the struct's first field, whose
+// comments the next round emitted twice again: the text multiplied once per
+// round (no fixed point, the generated file grew without bound). The struct
+// header keeps the comments of a node that has no member line - the root struct
+// and the sample element of an array of objects - and the C++ model has no slot
+// for those, so they re-bind to the struct's first member: ONE round of
+// placement normalization, then a byte fixed point (never growth). Comment
+// metadata is not part of value identity, and no comment text is re-emitted
+// more times than it was written.
 //
 // Known limitations:
 //   - Paren-init for struct types (`Foo f(1, 2);`) maps positional args to
@@ -395,6 +407,9 @@ private:
   std::unordered_set<const void*> busyObjects_;
   std::unordered_map<const asvJSONValue*, CppType> objTypeCache_;
   std::unordered_map<std::string, size_t> structIndex_;
+  // Nodes reached as a field value: their comments belong to the field line
+  // (renderStruct skips the struct-header copies for them).
+  std::unordered_set<const asvJSONValue*> fieldSrcs_;
   std::vector<std::string> order_;
   bool usedVariant_ = false;
   bool usedUniquePtr_ = false;
@@ -764,11 +779,23 @@ inline std::string CppGenerator::cppIntLiteral(long long n) {
 
 inline void CppGenerator::renderStruct(const StructDef& s, std::string& out) const {
   const asvJSONValue* cs = s.commentSrc ? s.commentSrc : s.src;
-  if (cs && cs->comments) cppEmitComments(out, cs->comments->leading, 0, opts_);
+  // A struct inferred from a member's OBJECT value is registered from that same
+  // node, which is also the field's FieldDef::src. The MEMBER line is the
+  // canonical comment site: the reader re-attaches a field's leading/trailing
+  // comments to the member VALUE (parseStructBody + materialize). Emitting the
+  // node's comments at the struct header as well wrote every one of them twice,
+  // and the reader bound the header copy to the struct's FIRST FIELD, whose
+  // comments the next round emitted twice again - the comment text multiplied
+  // once per round, so enc(dec(enc(t))) != enc(t) and the generated file grew
+  // without bound (probe sw139: one extra "//t2" line before the first field
+  // per round). Only a node that is not reached as a field value - the root
+  // struct - has the header as its only site, so it keeps these comments.
+  const bool atField = cs && fieldSrcs_.count(cs) != 0;
+  if (!atField && cs && cs->comments) cppEmitComments(out, cs->comments->leading, 0, opts_);
   out += isC() ? "typedef struct " : "struct ";
   out += s.name;
   out += " {";
-  if (cs) cppEmitTrailing(out, cs, opts_);
+  if (!atField && cs) cppEmitTrailing(out, cs, opts_);
   out += '\n';
   for (const auto& f : s.fields) {
     if (f.src && f.src->comments) cppEmitComments(out, f.src->comments->leading, 1, opts_);
@@ -782,7 +809,7 @@ inline void CppGenerator::renderStruct(const StructDef& s, std::string& out) con
     if (f.src) cppEmitTrailing(out, f.src, opts_);
     out += '\n';
   }
-  if (cs && cs->comments) cppEmitComments(out, cs->comments->closing, 1, opts_);
+  if (!atField && cs && cs->comments) cppEmitComments(out, cs->comments->closing, 1, opts_);
   out += '}';
   if (isC()) { out += ' '; out += s.name; out += ';'; }
   else out += ';';
@@ -855,6 +882,14 @@ inline std::string CppGenerator::run(const asvJSONValue* root) {
 
   for (size_t i = 0; i < structs_.size(); i++) structIndex_[structs_[i].name] = i;
   for (size_t i = 0; i < structs_.size(); i++) topoVisit(i);
+
+  // Every node reached as a field value has its comments written at the FIELD
+  // line - the site from which the reader binds them back onto that value.
+  // renderStruct uses this to skip the struct-header copies (see there).
+  fieldSrcs_.clear();
+  for (const auto& s : structs_)
+    for (const auto& f : s.fields)
+      if (f.src) fieldSrcs_.insert(f.src);
 
   std::string out;
   if (opts_.emitIncludes) {
