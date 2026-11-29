@@ -18748,6 +18748,123 @@ TEST(testTomlSpecialTypes) {
   }
 }
 
+TEST(testTOMLEncoderMatrix) {
+  // Wave 106 axis 10 (probe sw125): the toTOML() spelling side walked
+  // end-to-end (the decoder got its spec matrix in wave 105; the encoder
+  // never had one). The code was clean; every shape is a byte fixed point
+  // through fromTOML(toTOML(t)).
+  {
+    asvJSON j;
+    // null members are dropped (TOML has no null): the key disappears.
+    ASSERT(j.parse("{\"i\":1,\"d\":1.5,\"s\":\"x\",\"b\":true,\"n\":null}"));
+    std::string o = j.toTOML();
+    ASSERT_EQ(o, std::string("i = 1\nd = 1.5\ns = \"x\"\nb = true\n"));
+    asvJSON b;
+    ASSERT(b.fromTOML(o));
+    ASSERT_EQ(b.toTOML(), o);
+    // Integral doubles keep the ".0" suffix; INT64 max is bare.
+    ASSERT(j.parse("{\"z\":0,\"d0\":1.0,\"big\":9223372036854775807}"));
+    o = j.toTOML();
+    ASSERT(o.find("d0 = 1.0") != std::string::npos);
+    ASSERT(o.find("big = 9223372036854775807") != std::string::npos);
+    ASSERT(b.fromTOML(o));
+    ASSERT_EQ(b.toTOML(), o);
+    // Strings: basic form with \" \n \t escapes; control bytes go out as
+    // \uXXXX; raw UTF-8 stays raw.
+    ASSERT(j.parse("{\"q\":\"a\\\"b\",\"nl\":\"a\\nb\",\"ctrl\":\"a\\u0001b\",\"u\":\"\\u00e9\"}"));
+    o = j.toTOML();
+    ASSERT(o.find("q = \"a\\\"b\"") != std::string::npos);
+    ASSERT(o.find("ctrl = \"a\\u0001b\"") != std::string::npos);
+    ASSERT(o.find("u = \"\xC3\xA9\"") != std::string::npos);   // raw UTF-8
+    ASSERT(b.fromTOML(o));
+    ASSERT(*j.getRoot() == *b.getRoot());
+    ASSERT_EQ(b.toTOML(), o);
+  }
+  {
+    asvJSON j, b;
+    // Nested objects become [a]/[a.b] headers; arrays of scalars inline;
+    // arrays of objects become repeated [[name]] table headers; a mixed
+    // array stays inline with nested inline tables.
+    ASSERT(j.parse("{\"a\":{\"b\":{\"c\":1}},\"xs\":[1,2,3]}"));
+    std::string o = j.toTOML();
+    ASSERT(o.find("[a.b]") != std::string::npos);
+    ASSERT(o.find("xs = [1, 2, 3]") != std::string::npos);
+    ASSERT(b.fromTOML(o));
+    ASSERT_EQ(b.toTOML(), o);
+    ASSERT(j.parse("{\"items\":[{\"id\":1},{\"id\":2}]}"));
+    o = j.toTOML();
+    ASSERT_EQ(o, std::string("[[items]]\nid = 1\n[[items]]\nid = 2\n"));
+    ASSERT(b.fromTOML(o));
+    ASSERT(*j.getRoot() == *b.getRoot());
+    ASSERT(j.parse("{\"m\":[1,\"a\",[2],{\"k\":3}]}"));
+    o = j.toTOML();
+    ASSERT(o.find("m = [1, \"a\", [2], {k = 3}]") != std::string::npos);
+    ASSERT(b.fromTOML(o));
+    ASSERT_EQ(b.toTOML(), o);
+    // Empty containers: [] inline, {} as a bare header (both re-parse).
+    ASSERT(j.parse("{\"e\":{},\"ea\":[]}"));
+    o = j.toTOML();
+    ASSERT(b.fromTOML(o));
+    ASSERT_EQ(b.toTOML(), o);
+    // Dotted-looking and space-bearing keys are QUOTED on output (no bare
+    // form); an empty key keeps a quoted spelling and round-trips.
+    ASSERT(j.parse("{\"a.b\":1,\"a b\":2}"));
+    o = j.toTOML();
+    ASSERT(o.find("\"a.b\" = 1") != std::string::npos);
+    ASSERT(b.fromTOML(o));
+    ASSERT(*j.getRoot() == *b.getRoot());
+    // Root drift (documented): an array root wraps under "item" as an
+    // array-of-tables; a scalar root wraps under "value".
+    ASSERT(j.parse("[{\"a\":1},{\"a\":2}]"));
+    o = j.toTOML();
+    ASSERT(o.find("[[item]]") != std::string::npos);
+    ASSERT(b.fromTOML(o));
+    ASSERT(b.getRoot()->hasKey("item"));
+    ASSERT(j.parse("5"));
+    ASSERT_EQ(j.toTOML(), std::string("value = 5\n"));
+    ASSERT(b.fromTOML(j.toTOML()));
+    ASSERT(b.getRoot()->get("value")->getInt() == 5);
+    // A DATETIME node goes out BARE and re-types as DATETIME (wave 105
+    // type truth): the encoder does not quote it.
+    ASSERT(j.parse("{\"t\":\"2024-01-01T12:00:00Z\"}"));
+    ASSERT(j.getRoot()->get("t")->type == asvJSONValue::DATETIME);
+    o = j.toTOML();
+    ASSERT(o.find("t = 2024-01-01T12:00:00Z") != std::string::npos);
+    ASSERT(b.fromTOML(o));
+    ASSERT(b.getRoot()->get("t")->type == asvJSONValue::DATETIME);
+    ASSERT_EQ(b.toTOML(), o);
+  }
+  {
+    // Encoder/decoder DEPTH PARITY (wave 53 rule): a 48-object chain encodes
+    // and re-parses (48 dotted segments + scalar = the documented legal
+    // boundary); the 49th container level is refused BY THE ENCODER with the
+    // named error instead of emitting a document its decoder rejects.
+    auto chain = [](asvJSON& out, int n) {
+      std::unique_ptr<asvJSONValue> cur = asvJSONValue::makeInt(7);
+      for (int i = 0; i < n && cur; ++i) {
+        auto o = asvJSONValue::makeObject();
+        o->obj->emplace("k", std::move(cur));
+        cur = std::move(o);
+      }
+      out.setRoot(std::move(cur));
+    };
+    asvJSON j48;
+    chain(j48, 48);
+    std::string o = j48.toTOML();
+    asvJSON b;
+    ASSERT(b.fromTOML(o));                       // decoder accepts its cap
+    ASSERT_EQ(b.toTOML(), o);
+    asvJSON j49;
+    chain(j49, 49);
+    bool threw = false;
+    try { j49.toTOML(); } catch (const asvJSONError& ex) {
+      threw = true;
+      ASSERT_EQ(ex.what(), std::string("TOML: nesting too deep"));
+    }
+    ASSERT(threw);
+  }
+}
+
 TEST(testFromTOML) {
   // Direct parsing: simple key=value
   {
@@ -46070,6 +46187,7 @@ RUN(testGOONSpecialValues);
 	RUN(testToTOML);
 	RUN(testTomlSpecialTypes);
 	RUN(testFromTOML);
+	RUN(testTOMLEncoderMatrix);
 	RUN(testTomlReviewFixes);
 	RUN(testTomlGrowthGuards);
 	RUN(testTomlSpecConformance);
