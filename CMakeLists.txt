@@ -23,6 +23,15 @@ target_include_directories(test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_executable(test_minimal test_minimal.cpp)
 target_include_directories(test_minimal PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 
+# Opt-in sorted std::map build (ASVJSON_USE_ORDERED_MAP): documented in
+# core.hpp, historically compiled by NOTHING - the configuration did not even
+# build (std::map::insert_or_assign returns a pair, the parse loop wanted the
+# custom map's bool; fixed via mapInsertOrAssign in detail/common.hpp). This
+# target keeps the configuration compiling and pins its sorted-order contract.
+add_executable(test_ordered test_ordered.cpp)
+target_compile_definitions(test_ordered PRIVATE ASVJSON_USE_ORDERED_MAP)
+target_include_directories(test_ordered PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+
 # --- CLI converter ---
 add_executable(convert web/convert.cpp)
 target_include_directories(convert PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
@@ -42,7 +51,7 @@ add_custom_command(TARGET asvjserver POST_BUILD
           $<TARGET_FILE_DIR:asvjserver>/public)
 
 if(MSVC)
-  foreach(tgt examples test test_minimal convert asvjserver)
+  foreach(tgt examples test test_minimal test_ordered convert asvjserver)
     target_compile_options(${tgt} PRIVATE /MT$<$<CONFIG:Debug>:d>)
   endforeach()
   # test.cpp is a ~38k-line TU; it exceeds the COFF 65k-section object limit

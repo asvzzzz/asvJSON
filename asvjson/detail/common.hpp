@@ -60,6 +60,20 @@ inline auto mapCount(Map& m, std::string_view k) { return m.count(std::string(k)
 #endif
 #endif
 
+// insert_or_assign with a UNIFORM result across the two map backends: true
+// when a NEW member was created. ObjectMapT returns bool; std::map (the
+// opt-in ASVJSON_USE_ORDERED_MAP build) returns pair<iterator,bool> - the
+// parse loop's `if (insert_or_assign(...))` did not even COMPILE in the
+// sorted build (probe sw145: the documented configuration was never built).
+template<typename M, typename K, typename V>
+inline bool mapInsertOrAssign(M& m, K&& k, V&& v) {
+#ifdef ASVJSON_USE_ORDERED_MAP
+  return m.insert_or_assign(std::forward<K>(k), std::forward<V>(v)).second;
+#else
+  return m.insert_or_assign(std::forward<K>(k), std::forward<V>(v));
+#endif
+}
+
 } // namespace asvJSONInternal
 
 namespace asvJSONInternal {

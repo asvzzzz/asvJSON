@@ -1533,8 +1533,10 @@ private:
 				if (!val) { --parseDepth; throw asvJSONError("Failed to parse object value"); }
 				// One hash lookup: replace in place on duplicate keys (last
 				// wins), insert otherwise. insert_or_assign reports whether a
-				// new member was added so objSize stays the unique-count.
-				if (obj->obj->insert_or_assign(std::move(key), std::move(val))) objSize++;
+				// new member was added so objSize stays the unique-count -
+				// through mapInsertOrAssign, whose result type is uniform for
+				// both map backends (std::map returns a pair).
+				if (mapInsertOrAssign(*obj->obj, std::move(key), std::move(val))) objSize++;
 				skip();
 				if (cur() == '}') { next(); break; }
 				if (cur() == ',') next();
