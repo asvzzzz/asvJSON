@@ -6,6 +6,12 @@
 //   - xmlns declarations become "@xmlns" and "@xmlns:prefix" attributes
 //
 // Semantics notes:
+//   - Node comment METADATA (asvJSONValue::comments) is NOT part of the XML
+//     mapping: toXML() never writes it and fromXML() skips the comments it
+//     finds, so comment-annotated trees encode comment-free (and stay a byte
+//     fixed point). Formats that do carry it: YAML, INI, JSON5, RON, dotenv,
+//     Java Properties (collect + re-emit), ADE (emit only), C++ (struct-member
+//     comments). Probe sw139.
 //   - <x/> and <x></x> parse identically; a lone type="..." attribute on an
 //     empty element pins the empty typed value (string/binary/array/object/
 //     extension), so both forms round-trip.

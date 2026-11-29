@@ -19,7 +19,8 @@
 // <integer> -> INT, <real> -> DOUBLE, <true/>/<false/> -> BOOL, <date> ->
 // DATETIME, <data> -> BINARY, <dict> (alternating <key>/value) -> OBJECT and
 // <array> -> ARRAY. XML comments and the optional XML declaration/DOCTYPE are
-// accepted on parse and dropped on output. Tag attributes are accepted and
+// accepted on parse and dropped on output; per-node comment metadata
+// (asvJSONValue::comments) is never emitted either (see the xml.hpp note). Tag attributes are accepted and
 // ignored (the standard <plist version="1.0"> and stray attributes alike);
 // the attribute run is scanned quote-aware, so a '>' inside an attribute
 // value (legal in XML 1.0) does not end the tag. A
