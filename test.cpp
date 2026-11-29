@@ -38785,6 +38785,178 @@ TEST(testJSONPathSpecFixes) {
 // `$.obj <= $.obj`, `true <= true` and `null <= null` all came back false.
 // The header note claiming "an empty operand yields false for every operator
 // except ==" was equally wrong for `!=` (one-empty != is true).
+TEST(testSetTransportMatrix) {
+  // The yaml_set flag is part of value identity (operator== compares it, wave 61),
+  // so every format that CAN spell an object must carry a YAML set as the
+  // {"$set":[...]} envelope, not as its {key: null} members. Probe sw131/sw132
+  // matrix: the RON/TRON encoders wrote "{}" for an EMPTY set (the empty-object
+  // shortcut ran BEFORE the marker branch, so the flag vanished and RON lost
+  // byte stability), the JSON5/GOON/TOON encoders never wrote the marker their
+  // own decoders recognize, and TOML emitted a [table] whose null-valued members
+  // are dropped - the set's NAMES disappeared entirely.
+  auto toBytes = [](const std::vector<uint8_t>& b) {
+    return std::string(reinterpret_cast<const char*>(b.data()), b.size());
+  };
+  auto asBytes = [](const std::string& s) { return reinterpret_cast<const uint8_t*>(s.data()); };
+  struct TF {
+    const char* name;
+    std::function<std::string(const asvJSON&)> enc;
+    std::function<bool(asvJSON&, const std::string&)> dec;
+    bool lossless;
+  };
+  std::vector<TF> fmts;
+  fmts.push_back({"json", [](const asvJSON& j) { return j.serialize(); }, [](asvJSON& x, const std::string& s) { return x.parse(std::string_view(s)); }, true});
+  fmts.push_back({"json5", [](const asvJSON& j) { return j.toJSON5(); }, [](asvJSON& x, const std::string& s) { return x.fromJSON5(std::string_view(s)); }, true});
+  fmts.push_back({"yaml", [](const asvJSON& j) { return j.toYAML(true); }, [](asvJSON& x, const std::string& s) { return x.fromYAML(std::string_view(s)); }, true});
+  fmts.push_back({"toml", [](const asvJSON& j) { return j.toTOML(true); }, [](asvJSON& x, const std::string& s) { return x.fromTOML(std::string_view(s)); }, true});
+  fmts.push_back({"toml-c", [](const asvJSON& j) { return j.toTOML(false); }, [](asvJSON& x, const std::string& s) { return x.fromTOML(std::string_view(s)); }, true});
+  fmts.push_back({"goon", [](const asvJSON& j) { return j.toGOON(); }, [](asvJSON& x, const std::string& s) { return x.fromGOON(std::string_view(s)); }, true});
+  fmts.push_back({"toon", [](const asvJSON& j) { return j.toTOON(); }, [](asvJSON& x, const std::string& s) { return x.fromTOON(std::string_view(s)); }, true});
+  fmts.push_back({"tron", [](const asvJSON& j) { return j.toTRON(); }, [](asvJSON& x, const std::string& s) { return x.fromTRON(std::string_view(s)); }, true});
+  fmts.push_back({"ron", [](const asvJSON& j) { return j.toRON(); }, [](asvJSON& x, const std::string& s) { return x.fromRON(std::string_view(s)); }, true});
+  fmts.push_back({"sexpr", [](const asvJSON& j) { return j.toSexpr(); }, [](asvJSON& x, const std::string& s) { return x.fromSexpr(std::string_view(s)); }, true});
+  fmts.push_back({"ini", [](const asvJSON& j) { return j.toINI(); }, [](asvJSON& x, const std::string& s) { return x.fromINI(std::string_view(s)); }, false});
+  fmts.push_back({"ade", [](const asvJSON& j) { return j.toADE(false); }, [](asvJSON& x, const std::string& s) { return x.fromADE(std::string_view(s), false); }, false});
+  fmts.push_back({"xml", [](const asvJSON& j) { return j.toXML(); }, [](asvJSON& x, const std::string& s) { return x.fromXML(std::string_view(s)); }, false});
+  fmts.push_back({"plist", [](const asvJSON& j) { return j.toPlist(); }, [](asvJSON& x, const std::string& s) { return x.fromPlist(std::string_view(s)); }, false});
+  fmts.push_back({"bencode", [](const asvJSON& j) { return j.toBencode(); }, [](asvJSON& x, const std::string& s) { return x.fromBencode(std::string_view(s)); }, false});
+  fmts.push_back({"cbor", [toBytes](const asvJSON& j) { return toBytes(j.toCBOR()); }, [asBytes](asvJSON& x, const std::string& s) { return x.fromCBOR(asBytes(s), s.size()); }, false});
+  fmts.push_back({"msgpack", [toBytes](const asvJSON& j) { return toBytes(j.toMessagePack()); }, [asBytes](asvJSON& x, const std::string& s) { return x.fromMessagePack(asBytes(s), s.size()); }, false});
+  fmts.push_back({"ubjson", [toBytes](const asvJSON& j) { return toBytes(j.toUBJSON()); }, [asBytes](asvJSON& x, const std::string& s) { return x.fromUBJSON(asBytes(s), s.size()); }, false});
+  fmts.push_back({"bson", [toBytes](const asvJSON& j) { return toBytes(j.toBSON()); }, [asBytes](asvJSON& x, const std::string& s) { return x.fromBSON(asBytes(s), s.size()); }, false});
+
+  // (1) non-empty + empty set. The lossless group restores the flag on BOTH and
+  //     the document is a byte fixed point; the rest lose only the flag (the
+  //     names survive as ordinary keys - never silent content loss).
+  {
+    asvJSON src;
+    ASSERT(src.parse(std::string_view(R"({"s":{"$set":["a","b","c"]},"e":{"$set":[]}})")));
+    for (auto& f : fmts) {
+      std::string e1 = f.enc(src);
+      asvJSON j1;
+      if (!f.dec(j1, e1)) {
+        std::string m = std::string(f.name) + ": decode of its own set document failed: " + j1.getLastError();
+        ASSERT_MSG(false, m.c_str());
+        continue;
+      }
+      std::string e2 = f.enc(j1);
+      std::string fm = std::string(f.name) + ": set document is not a byte fixed point";
+      ASSERT_MSG(e2 == e1, fm.c_str());
+      auto* s1 = j1.getRoot()->get("s");
+      auto* e1n = j1.getRoot()->get("e");
+      if (f.lossless) {
+        std::string tm = std::string(f.name) + ": set lost its flag through its own round trip";
+        ASSERT_MSG(*src.getRoot() == *j1.getRoot(), tm.c_str());
+        ASSERT(s1 && s1->yaml_set);
+        ASSERT(s1 && s1->size() == 3);
+        ASSERT(e1n && e1n->yaml_set);          // the EMPTY set must stay a set
+        ASSERT(e1n && e1n->size() == 0);
+      } else {
+        ASSERT(s1 && !s1->yaml_set);
+        ASSERT(s1 && s1->hasKey("a") && s1->hasKey("b") && s1->hasKey("c"));
+      }
+    }
+  }
+  // (2) the MongoDB-shaped plain object is never mistaken for a set (wave 79),
+  //     in every format that recognizes the envelope.
+  {
+    asvJSON src;
+    ASSERT(src.parse(std::string_view(R"({"s":{"$set":[1,2]}})")));
+    for (auto& f : fmts) {
+      if (!f.lossless) continue;
+      std::string e1 = f.enc(src);
+      asvJSON j1;
+      std::string m = std::string(f.name) + ": plain $set object rejected";
+      ASSERT_MSG(f.dec(j1, e1), m.c_str());
+      auto* s1 = j1.getRoot()->get("s");
+      std::string m2 = std::string(f.name) + ": plain $set object became a set";
+      ASSERT_MSG(s1 && !s1->yaml_set && s1->hasKey("$set"), m2.c_str());
+      std::string m3 = std::string(f.name) + ": plain $set object drifted";
+      ASSERT_MSG(*src.getRoot() == *j1.getRoot(), m3.c_str());
+    }
+  }
+  // (3) RON / TRON: the empty set spells the marker, not "{}" (the encoder fix);
+  //     a plain empty map still gets no marker.
+  {
+    asvJSON src;
+    ASSERT(src.parse(std::string_view(R"({"e":{"$set":[]}})")));
+    ASSERT(src.getRoot()->get("e")->yaml_set);
+    std::string r = src.toRON();
+    std::string t = src.toTRON();
+    ASSERT_MSG(r.find("$set") != std::string::npos, r.c_str());
+    ASSERT_MSG(t.find("$set") != std::string::npos, t.c_str());
+    asvJSON jr;
+    ASSERT(jr.fromRON(r));
+    ASSERT(jr.getRoot()->get("e")->yaml_set);
+    asvJSON jt;
+    ASSERT(jt.fromTRON(t));
+    ASSERT(jt.getRoot()->get("e")->yaml_set);
+    asvJSON plain;
+    ASSERT(plain.parse(std::string_view(R"({"e":{}})")));
+    ASSERT(plain.toRON().find("$set") == std::string::npos);
+    ASSERT(plain.toTRON().find("$set") == std::string::npos);
+    ASSERT(plain.toRON() != r);   // {} and the marker are different spellings
+  }
+  // (4) TOML: the set's names survive (the old [table] form dropped every
+  //     null-valued member, so {"s":{"$set":["a","b"]}} became an EMPTY table),
+  //     and a set as the whole document is wrapped, not emitted empty.
+  {
+    asvJSON src;
+    ASSERT(src.parse(std::string_view(R"({"s":{"$set":["a","b"]}})")));
+    std::string t = src.toTOML(true);
+    ASSERT_MSG(t.find("$set") != std::string::npos, t.c_str());
+    asvJSON j1;
+    ASSERT(j1.fromTOML(t));
+    auto* s1 = j1.getRoot()->get("s");
+    ASSERT(s1 && s1->yaml_set && s1->hasKey("a") && s1->hasKey("b"));
+    ASSERT(*src.getRoot() == *j1.getRoot());
+    asvJSON root;
+    ASSERT(root.parse(std::string_view(R"({"$set":["x"]})")));
+    std::string rt = root.toTOML(true);
+    ASSERT(!rt.empty());
+    asvJSON j2;
+    ASSERT_MSG(j2.fromTOML(rt), rt.c_str());
+    auto* w = j2.getRoot()->get("value");
+    ASSERT(w && w->yaml_set && w->hasKey("x"));
+  }
+  // (5) a set nested in an array: GOON's tabular layout and TRON's class hoist
+  //     must not flatten it into rows.
+  {
+    asvJSON src;
+    ASSERT(src.parse(std::string_view(R"({"rows":[{"$set":["a"]},{"$set":["b"]}]})")));
+    {
+      std::string g = src.toGOON();
+      asvJSON j1;
+      ASSERT_MSG(j1.fromGOON(std::string_view(g)), g.c_str());
+      auto* rows = j1.getRoot()->get("rows");
+      ASSERT(rows && rows->size() == 2);
+      ASSERT(rows->get(0)->yaml_set && rows->get(1)->yaml_set);
+      ASSERT(*src.getRoot() == *j1.getRoot());
+    }
+    {
+      std::string tn = src.toTOON();
+      asvJSON j2;
+      ASSERT_MSG(j2.fromTOON(std::string_view(tn)), tn.c_str());
+      auto* rows = j2.getRoot()->get("rows");
+      ASSERT(rows && rows->size() == 2);
+      ASSERT(rows->get(0)->yaml_set && rows->get(1)->yaml_set);
+      ASSERT(*src.getRoot() == *j2.getRoot());
+    }
+    {
+      std::string rn = src.toRON();
+      asvJSON j3;
+      ASSERT_MSG(j3.fromRON(rn), rn.c_str());
+      ASSERT(*src.getRoot() == *j3.getRoot());
+    }
+    {
+      std::string tn = src.toTRON();
+      asvJSON j4;
+      ASSERT_MSG(j4.fromTRON(tn), tn.c_str());
+      ASSERT(*src.getRoot() == *j4.getRoot());
+    }
+  }
+}
+
 TEST(testJSONPathFilterDifferential) {
 	asvJSON doc;
 	ASSERT(doc.parse(std::string_view(R"([{"obj":{"x":"y"},"arr":[2,3]}])")));
@@ -46816,6 +46988,7 @@ RUN(testSchemaJsonPointerRefs);
 	RUN(testJSONPathSpecFixes);
 	RUN(testJSONPathSpecMatrix);
 	RUN(testJSONPathFilterDifferential);
+	RUN(testSetTransportMatrix);
 	RUN(testJSONPathSyntaxErrorRollback);
 
 	std::cout << "\n--- JSON SAX Parser Tests ---\n";

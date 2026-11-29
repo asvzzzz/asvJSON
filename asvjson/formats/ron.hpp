@@ -1347,9 +1347,14 @@ inline void ronSerializeVal(const asvJSONValue* v, std::string& out, int depth, 
     case asvJSONValue::OBJECT: {
       const asvJSONValue* rng = nullptr;
       if (ronIsRangeObject(v, rng)) { ronEmitRange(rng, out); break; }
-      if (v->obj->empty()) { out += "{}"; break; }
       if (v->yaml_set) {
-        // YAML !!set marker form: {"$set":["a","b"]}
+        // YAML !!set marker form: {"$set":["a","b"]}. This branch MUST come
+        // before the empty-object shortcut: an EMPTY set ({"$set":[]}) has no
+        // members, and writing it as "{}" made it decode back as a plain empty
+        // map - the yaml_set flag is part of value identity (operator==), so
+        // the round trip silently changed the tree. fromRON() feeds the core
+        // JSON parser, which recognizes the sole-key/all-string envelope even
+        // with an empty array (the same rule JSON/YAML pin).
         out += "{ \"$set\": [ ";
         bool sfirst = true;
         for (const auto& [k, child] : *(v->obj)) {
@@ -1362,6 +1367,7 @@ inline void ronSerializeVal(const asvJSONValue* v, std::string& out, int depth, 
         out += " ] }";
         break;
       }
+      if (v->obj->empty()) { out += "{}"; break; }
       bool allIdents = true;
       for (const auto& [k, child] : *(v->obj)) {
         if (!ronIsValidFieldKey(k)) { allIdents = false; break; }

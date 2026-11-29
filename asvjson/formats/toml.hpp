@@ -307,6 +307,29 @@ inline std::string tomlVal(const asvJSONValue* v, int depth = 1) {
     case T::OBJECT: {
       if (depth > static_cast<int>(asvJSONValue::MAX_NESTING_DEPTH))
         throw asvJSONError("TOML: nesting too deep");
+      if (!v->obj) return "{}";
+      if (v->yaml_set) {
+        // A YAML set is a map of null-valued keys PLUS the yaml_set flag, and
+        // TOML drops null members entirely - emitted as a [table] its member
+        // NAMES vanished ([s] with no keys at all). Emit the library's
+        // Extended-JSON envelope as an INLINE table instead: parseTomlValue
+        // feeds inline values to the core JSON parser, which recognizes the
+        // sole-key/all-string $set shape and restores the flag (the same
+        // convention the RON/TRON/sexpr encoders use). The header form is not
+        // an option: [table] members are built by tomlNavigate, which has no
+        // envelope recognition.
+        std::string out = "{ " + tomlEscapeStr("$set") + " = [";
+        bool first = true;
+        for (const auto& [k, val] : *v->obj) {
+          if (!asvJSONValue::checkStringLen(k.size()))
+            throw asvJSONError("TOML: key too long");
+          if (!first) out += ", ";
+          first = false;
+          out += tomlEscapeStr(k);
+        }
+        out += "] }";
+        return out;
+      }
       if (!v->obj || v->obj->empty()) return "{}";
       std::string out = "{";
       bool first = true;
@@ -1367,6 +1390,14 @@ inline void tomlEmitVal(const asvJSONValue* v, const std::string& prefix, bool n
   if (v->type == T::OBJECT && v->obj) {
     if (depth > static_cast<int>(asvJSONValue::MAX_NESTING_DEPTH))
       throw asvJSONError("TOML: nesting too deep");
+    if (v->yaml_set) {
+      // A set has no table spelling: as the whole document a header table would
+      // empty it (null members are dropped), so wrap it under `value =` the way
+      // a scalar/array root is wrapped. Non-root sets never reach here because
+      // isSubtable() below routes them through tomlVal's inline envelope form.
+      out += "value = " + tomlVal(v, depth) + "\n";
+      return;
+    }
     if (!pretty) {
       // Compact: inline all nested objects as {key = val} tables
       for (const auto& [k, val] : *v->obj) {
@@ -1382,10 +1413,15 @@ inline void tomlEmitVal(const asvJSONValue* v, const std::string& prefix, bool n
       // "[child]" would leak into the child table ({"o":{"a":1},"y":1} would
       // move y inside o). Scalar members first, subtable headers after.
       auto isSubtable = [](const asvJSONValue* val) {
-        if (val->type == T::OBJECT) return true;
+        // A yaml_set object is NEVER a [table]: its members are null-valued and
+        // a header table drops them (the set's names would disappear). It goes
+        // through tomlVal as the inline `$set` envelope instead (see tomlVal).
+        if (val->type == T::OBJECT) return !val->yaml_set;
         if (val->type == T::ARRAY && val->arr && !val->arr->empty()) {
-          for (const auto& e : *val->arr)
+          for (const auto& e : *val->arr) {
             if (e->type != T::OBJECT) return false;
+            if (e->yaml_set) return false;   // same reason: inline, not [[table]]
+          }
           return true;
         }
         return false;

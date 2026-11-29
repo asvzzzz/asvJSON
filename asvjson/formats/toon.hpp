@@ -265,6 +265,27 @@ inline void valToToon(const asvJSONValue* v, std::string& out, int indent, const
 //   - non-uniform / array of objects: "- [M]:" header, then nested items at
 //     depth +1 relative to the hyphen line (Sec. 9.4). Tabular form is not
 //     available in list-item position, so nested objects/arrays use list form.
+// The Extended-JSON set marker as one-line TOON inline JSON: a yaml_set object
+// has no TOON field form (its members are all null, so writing them yields a
+// plain {key: null} map and the flag - which operator== compares - is gone).
+// The value position and the "- " list-item position both accept a complete
+// `{...}` cell, and fromTOON() funnels cells through the core JSON parser,
+// which recognizes the sole-key/all-string $set envelope (the JSON/YAML/RON/
+// TRON/sexpr convention).
+inline std::string toonSetFlowText(const asvJSONValue* v) {
+  std::string flow = "{\"$set\":[";
+  bool first = true;
+  for (const auto& [k, child] : *(v->obj)) {
+    if (!first) flow += ',';
+    first = false;
+    flow += '"';
+    appendJsonEscaped(flow, k);
+    flow += '"';
+  }
+  flow += "]}";
+  return flow;
+}
+
 inline void toonNestedArrayItem(const asvJSONValue* v, std::string& out, int indent, int depth) {
   // Self-recursion happens only through the ARRAY branch below (never through a
   // valToToon round-trip), so the depth guard must live here -- and it throws
@@ -310,6 +331,11 @@ inline void toonNestedArrayItem(const asvJSONValue* v, std::string& out, int ind
     auto* e = v->get(i);
     if (!e) continue;
     if (e->type == asvJSONValue::OBJECT) {
+      // A yaml_set item has no field form (its members are all null, and the
+      // hyphen-carry spelling would decode back as a plain map): write the
+      // {"$set":[...]} envelope as an inline JSON cell, which fromTOON() hands
+      // to the core parser and the flag comes back.
+      if (e->yaml_set && e->obj) { out += cpad + "- " + toonSetFlowText(e) + "\n"; continue; }
       // Sec. 10: a non-empty object item carries its FIRST field on the hyphen
       // line ("- key: value"), remaining fields one level right of the hyphen.
       // Pick the first member with a renderable child (a raw-API null child
@@ -368,6 +394,15 @@ inline void valToToon(const asvJSONValue* v, std::string& out, int indent, const
   const bool isRoot = key.empty() && depth == 0;
   std::string pad(static_cast<size_t>(indent) * 2, ' ');
   if (v->type == asvJSONValue::OBJECT) {
+    if (v->yaml_set && v->obj) {
+      // Set marker BEFORE the empty-object spelling: an EMPTY set has no
+      // members, and `{}` decodes back as a plain map, silently dropping the
+      // yaml_set flag. The envelope cell keeps it (see toonSetFlowText).
+      const std::string flow = toonSetFlowText(v);
+      if (!isRoot) out += pad + toonQuoteVal(key) + ": " + flow + "\n";
+      else out += pad + flow + "\n";
+      return;
+    }
     // Defense in depth: the factories always allocate obj, but a raw-constructed
     // OBJECT node (type set by hand) would UB-dereference it here. Treat a null
     // obj as empty - the empty-object spelling is always re-parseable.
@@ -418,6 +453,9 @@ inline void valToToon(const asvJSONValue* v, std::string& out, int indent, const
       auto* child = v->get(i);
       if (!child) continue;
       if (child->type == asvJSONValue::OBJECT) {
+        // Same set-envelope rule as in toonNestedArrayItem: a flagged set is
+        // one inline JSON cell, never a run of null-valued fields.
+        if (child->yaml_set && child->obj) { out += cpad + "- " + toonSetFlowText(child) + "\n"; continue; }
         // Same Sec. 10 first-field-on-hyphen-line carry as in
         // toonNestedArrayItem above.
         const std::string* fk = nullptr;

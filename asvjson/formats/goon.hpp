@@ -207,6 +207,23 @@ inline void goonJsonText(const asvJSONValue* v, std::string& out, int depth = 0)
       return;
     }
     case asvJSONValue::OBJECT: {
+      if (v->yaml_set) {
+        // The set marker travels as the {"$set":[...]} envelope text, which the
+        // core JSON parser (every GOON flow cell funnels through it) reads back
+        // as a flagged set. Writing the members instead turned a set into a
+        // plain {key: null} map - the flag is part of value identity.
+        out += "{\"$set\":[";
+        bool sfirst = true;
+        for (const auto& [k, child] : *(v->obj)) {
+          if (!sfirst) out += ',';
+          sfirst = false;
+          out += '"';
+          appendJsonEscaped(out, k);
+          out += '"';
+        }
+        out += "]}";
+        return;
+      }
       out += '{';
       bool first = true;
       for (const auto& [k, child] : *(v->obj)) {
@@ -535,14 +552,17 @@ inline void goonSerializeArray(const asvJSONValue* arr, std::string& out, int in
     return;
   }
   // Check if all elements are objects with the same keys -> tabular format
-  bool tabular = (arr->size() > 0 && arr->get(0) && arr->get(0)->type == asvJSONValue::OBJECT);
+  bool tabular = (arr->size() > 0 && arr->get(0) && arr->get(0)->type == asvJSONValue::OBJECT &&
+                  !arr->get(0)->yaml_set);
   std::vector<std::string> cols;
   if (tabular) {
     if (arr->size() > 5 && opts.mode != GoonWriteOptions::Mode::Compact) {
       tabular = false;
     } else {
       for (size_t i = 1; i < arr->size(); i++) {
-        if (!arr->get(i) || arr->get(i)->type != asvJSONValue::OBJECT) { tabular = false; break; }
+        // A yaml_set element has no column form: the row cells would carry its
+        // names as ordinary keys and the flag would be gone on the way back.
+        if (!arr->get(i) || arr->get(i)->type != asvJSONValue::OBJECT || arr->get(i)->yaml_set) { tabular = false; break; }
       }
     }
   }
@@ -735,6 +755,14 @@ inline void goonSerializeArray(const asvJSONValue* arr, std::string& out, int in
     if (!lit.empty()) {
       out += pad + itemIndent + "- " + lit + "\n";
     } else if (child->type == asvJSONValue::OBJECT) {
+      if (child->yaml_set && child->obj) {
+        // A flagged set item is the one-line {"$set":[...]} envelope cell (see
+        // goonSerializeVal): the `-\n  key: _` block form decodes as a plain map.
+        std::string flow;
+        goonJsonText(child, flow, depth + 2);
+        out += pad + itemIndent + "- " + flow + "\n";
+        continue;
+      }
       out += pad + itemIndent + "-\n";
       if (child->obj) {
         // Keys of an object list-item sit one level deeper than the `-` marker
@@ -852,6 +880,31 @@ inline void goonSerializeVal(const asvJSONValue* v, std::string& out, int indent
       break;
     }
     case asvJSONValue::OBJECT: {
+      if (v->yaml_set) {
+        // YAML !!set marker form: {"$set":["a","b"]} on one line. The block
+        // form (one `key: _` line per member) decodes back as a PLAIN map: the
+        // yaml_set flag is part of value identity (operator==), so the round
+        // trip silently changed the tree. A complete single-line flow value is
+        // pure JSON to this decoder, and the core JSON parser recognizes the
+        // sole-key/all-string $set envelope (the JSON/YAML/RON/TRON/sexpr
+        // convention), which restores the flag.
+        std::string flow = "{\"$set\":[";
+        bool sfirst = true;
+        for (const auto& [k, child] : *(v->obj)) {
+          if (!sfirst) flow.push_back(',');
+          sfirst = false;
+          flow.push_back('"');
+          appendJsonEscaped(flow, k);
+          flow.push_back('"');
+        }
+        flow += "]}";
+        if (!key.empty() || depth > 0) {
+          out += pad;
+          goonWriteKey(key, out, opts);
+          out += ": " + flow + "\n";
+        } else out += pad + flow + "\n";
+        return;
+      }
       if (!v->obj || v->obj->empty()) {
         if (!key.empty() || depth > 0) {
           out += pad;

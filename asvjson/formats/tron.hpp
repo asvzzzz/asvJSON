@@ -311,7 +311,6 @@ inline void tronSerializeVal(const asvJSONValue* v,
       break;
     }
     case asvJSONValue::OBJECT: {
-      if (v->obj->empty()) { out += "{}"; break; }
       // Every member key is emitted either in the inline object form or as a
       // class property, and fromTRON() rejects a key past MAX_STRING_LEN, so
       // refuse to emit one (the INI encoder convention). Checked once per
@@ -322,7 +321,10 @@ inline void tronSerializeVal(const asvJSONValue* v,
       if (v->yaml_set) {
         // YAML !!set marker form: {"$set":["a","b"]}; the member keys become
         // the array strings in insertion order. fromTRON() recognizes this
-        // shape and restores the yaml_set flag.
+        // shape and restores the yaml_set flag. This branch MUST precede the
+        // empty-object shortcut: an EMPTY set has no members, and "{}" decodes
+        // back as a plain empty map, silently dropping the flag (which
+        // operator== compares). The marker form keeps it.
         out += "{\"$set\":[";
         bool sfirst = true;
         for (const auto& [k, _] : *v->obj) {
@@ -335,6 +337,7 @@ inline void tronSerializeVal(const asvJSONValue* v,
         out += "]}";
         break;
       }
+      if (v->obj->empty()) { out += "{}"; break; }
       auto sig = tronSchemaSignature(v);
       auto it = sigToClass.find(sig);
       if (it != sigToClass.end()) {

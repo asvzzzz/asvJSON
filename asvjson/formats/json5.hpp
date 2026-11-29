@@ -1206,6 +1206,24 @@ inline void json5SerializeVal(const asvJSONValue* v, std::string& out, int depth
       break;
     }
     case asvJSONValue::OBJECT: {
+      if (v->yaml_set) {
+        // The Extended-JSON set marker, never the member map: fromJSON5 parses
+        // through the core JSON parser, which restores the yaml_set flag from
+        // exactly this shape (the JSON/YAML/RON/TRON/sexpr convention). Writing
+        // the {key: null} members instead made a set decode back as a plain
+        // map - the flag is part of value identity (operator==).
+        out += "{\"$set\":[";
+        bool sfirst = true;
+        for (const auto& [k, child] : *(v->obj)) {
+          if (!sfirst) out += ',';
+          sfirst = false;
+          out += '"';
+          appendJsonEscaped(out, k);
+          out += '"';
+        }
+        out += "]}";
+        break;
+      }
       out += '{';
       if (pretty && !v->obj->empty()) out += '\n';
       size_t i = 0;
