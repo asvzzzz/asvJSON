@@ -13,6 +13,14 @@
 //   - The special key "#text" becomes element text content
 //   - Scalar children (INT/DOUBLE/BOOL_VAL) are also emitted as text content
 //     (e.g. {"text": 42} -> <text>42</text>)
+//   - A STRING child whose bare text the shared XML decoder would re-detect as
+//     another type carries the same type="string" annotation toXML() writes
+//     (<count>42</count> for INT, <count type="string">42</count> for the
+//     STRING "42"): without it {"k":"5"} re-read as {"k":5} and {"k":"true"} as
+//     a BOOL (probe sw135). The pin decision is xmlNeedsStringType() and knows
+//     the source's raw_number flag, so an overflowed or over-precise numeric
+//     LITERAL stays bare (bare is what restores STRING + raw_number) while a
+//     plain string holding the same text is pinned.
 //   - Arrays of objects create multiple child elements with the same parent tag
 //   - Numbers in attributes are emitted as bare numeric values
 //   - Booleans become "true"/"false" strings
@@ -64,8 +72,12 @@
 //   - Empty #text ("") on elements that round-trip as self-closing is silently
 //     dropped: {"g":{"@class":"x","#text":""}} -> <g class="x"/> -> {"g":{"@class":"x"}}.
 //     Semantically empty text == absent, but the shape changes from {#text:""} to absent.
-//   - svgSerializeElement has no depth guard - deeply nested programmatic trees can
-//     overflow the stack. Consistent with other encoders (toXML/toUBJSON/etc.).
+//   - svgSerializeElement caps the element chain at the depth the shared XML
+//     decoder accepts (47 levels) and throws "SVG: nesting too deep" past it -
+//     the same encoder/decoder parity as toXML().
+//   - A VOID element (rect, circle, ...) never carries the type="string" pin:
+//     its text content is dropped by design, so a numish STRING child of one is
+//     lost like any other child.
 //   - A C0 control byte other than tab, LF and CR has NO legal XML 1.0 spelling
 //     (the Char production excludes it and a character reference may not name it
 //     either), so toSVG() REPORTS it with an asvJSONError instead of writing it
@@ -79,6 +91,11 @@
 //     because the list itself is present. A SCALAR NaN/Inf attribute has no
 //     spelling at all and is omitted entirely. Both forms decode back as STRINGs,
 //     so the difference is in the emitted markup, not in the parsed tree.
+//   - Attributes are always STRINGs on the way back (the XML data model has no
+//     type annotation for an attribute value), so an INT/BOOL attribute value is
+//     stringified by the encoder and a raw_number STRING in an attribute loses
+//     its flag - the text is exact either way. Element TEXT, by contrast, is
+//     type-pinned (see the type="string" rule above).
 //   - A root-level "@name" key becomes an ordinary child element of the synthesized
 //     <svg> wrapper ({"@x":1,"y":2} -> <svg ...><_x>1</_x><y>2</y></svg>, see
 //     xmlSanitizeElementName), NOT an attribute of that wrapper. Attributes come
@@ -221,13 +238,24 @@ inline void svgSerializeElement(std::string& out, std::string_view tag, const as
 
 		// First pass: collect text content and check for element children
 		std::string textContent;
+		bool textNeedsPin = false;   // the #text is a STRING that would re-type
 		bool hasElementChildren = false;
 		for (const auto& [k, val] : *(v->obj)) {
 			if (!k.empty() && k[0] == '@') continue; // skip attributes
 			if (k == "#text") {
 				if (val) {
 					switch (val->type) {
-						case asvJSONValue::STRING:    textContent += val->str_data; break;
+						case asvJSONValue::STRING:
+							textContent += val->str_data;
+							// Same type="string" pin as toXML's #text path and
+							// the scalar-child branch below: bare text that the
+							// shared decoder would re-detect as a number/bool/
+							// null must be pinned, and an EMPTY #text needs the
+							// pin to survive at all next to element children.
+							// The raw_number flag is passed so the decision
+							// mirrors xmlDetectValue exactly.
+							if (xmlNeedsStringType(val->str_data, val->raw_number)) textNeedsPin = true;
+							break;
 						case asvJSONValue::INT:       textContent += std::to_string(val->num); break;
 						case asvJSONValue::DOUBLE:
 							if (std::isnan(val->dbl) || std::isinf(val->dbl)) break; // skip non-finite text
@@ -259,6 +287,7 @@ inline void svgSerializeElement(std::string& out, std::string_view tag, const as
 		// document never reached a fixed point (probe sw95: unbounded growth
 		// across rounds).
 		bool mixedInline = hasElementChildren && !textContent.empty();
+		if (textNeedsPin) out += " type=\"string\"";
 		if (hasElementChildren && !mixedInline) {
 			out += ">\n";
 		} else {
@@ -331,6 +360,13 @@ inline void svgSerializeElement(std::string& out, std::string_view tag, const as
 			out += "/>\n";
 			return;
 		}
+		// The shared XML decoder re-detects the type of bare element text, so a
+		// STRING that LOOKS like a scalar ("5", "true", "3.5", "1e5") came back
+		// as INT/BOOL/DOUBLE - toXML pins it with type="string" and SVG must do
+		// the same or the round trip silently re-typed the value (probe sw135:
+		// {"k":"5"} -> {"k":5}). The source's raw_number flag is passed so the
+		// pin decision matches xmlDetectValue node-for-node, flag included.
+		if (xmlNeedsStringType(v->str_data, v->raw_number)) out += " type=\"string\"";
 		out += '>';
 		xmlEscapeTextInto(out, v->str_data);
 		out += "</";
@@ -386,7 +422,13 @@ inline void asvJSONValue_toSVG(const asvJSONValue* v, std::string& out) {
 			svgSerializeElement(out, k, val.get(), 0, 0);
 		}
 	} else {
-		out += "<root>";
+		out += "<root";
+		// Same type="string" pin as the element paths: the shared decoder
+		// re-detects the type of bare text, so a scalar-root STRING "5" or
+		// "true" came back INT/BOOL through the <root> wrapper.
+		if (v->type == asvJSONValue::STRING && xmlNeedsStringType(v->str_data, v->raw_number))
+			out += " type=\"string\"";
+		out += ">";
 		switch (v->type) {
 			case asvJSONValue::STRING:
 				xmlEscapeTextInto(out, v->str_data);

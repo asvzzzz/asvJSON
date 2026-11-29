@@ -301,12 +301,13 @@ inline void dotenvFormatVal(const asvJSONValue* v, std::string& out) {
     }
     if (!needQuote && !rawNumber) {
       auto bare = dotenvParseVal(std::string(text), false);
-      // Documented drift (wave 107 axis 17): a bare text that re-reads as a
-      // STRING but gains the raw_number flag (an int64-overflow literal) is
-      // left unquoted on purpose, exactly as in INI - the degraded special
-      // types (OBJECTID hex, base64 payloads) are pinned in the bare spelling,
-      // and only the flag differs, not the text.
-      if (!bare || bare->type != keep) needQuote = true;
+      // A text that re-reads as a STRING but GAINS the raw_number flag (an
+      // int64-overflow digit run, an over-precise decimal) is quoted as well:
+      // raw_number is part of value identity (wave 61), so the bare spelling
+      // turned a plain STRING into a different node. The quoted form re-reads
+      // as a plain STRING, so the encoding stays a fixed point; a node that
+      // already carries the flag is left bare, which is what restores it.
+      if (!bare || bare->type != keep || bare->raw_number) needQuote = true;
     }
     if (needQuote) {
       out += '"';

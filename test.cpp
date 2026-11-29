@@ -7577,15 +7577,22 @@ TEST(testXMLAuditFixes2) {
 		ASSERT(b != nullptr && b->type == asvJSONValue::OBJECT);
 		ASSERT_EQ(std::string(b->get("@x:nil")->getString()), "true");
 	}
-	// AUDIT 14: leading-zero and overflow literals stay STRINGs without a
-	// type annotation (and a numeric-looking STRING round-trips with one).
+	// AUDIT 14: a leading-zero literal stays STRING with no annotation (the
+	// decoder yields a plain STRING, identical to the source), but an overflow
+	// digit run is annotated: unpinned, xmlDetectValue restores it as STRING +
+	// raw_number, and raw_number is part of value identity (wave 61) - so a
+	// plain "999...9" member came back a DIFFERENT node (operator== false) even
+	// though the text matched. Pinning keeps the node identical; a node that
+	// already carries the flag stays bare, because bare decodes back to exactly
+	// STRING + raw_number.
 	{
 		asvJSON j;
 		ASSERT(j.parse(std::string(R"({"a":"0123","b":"99999999999999999999999","c":"42"})")));
 		std::string xml = j.toXML();
-		// "0123"/overflow need no annotation: they re-detected as STRING anyway
+		// "0123" re-detects as a plain STRING - no annotation needed
 		ASSERT(xml.find("<a type=\"string\">") == std::string::npos);
-		ASSERT(xml.find("<b type=\"string\">") == std::string::npos);
+		// "99999999999999999999999" would re-detect as STRING + raw_number
+		ASSERT(xml.find("<b type=\"string\">") != std::string::npos);
 		// "42" WOULD re-detect as INT, so it carries the annotation
 		ASSERT(xml.find("<c type=\"string\">42</c>") != std::string::npos);
 		asvJSON j2;
@@ -7594,6 +7601,28 @@ TEST(testXMLAuditFixes2) {
 		ASSERT(j2.getRoot()->get("b")->type == asvJSONValue::STRING);
 		ASSERT(j2.getRoot()->get("c")->type == asvJSONValue::STRING);
 		ASSERT_EQ(std::string(j2.getRoot()->get("c")->getString()), "42");
+		// identity, not just type: the round trip reproduces the source tree
+		ASSERT(*j2.getRoot() == *j.getRoot());
+	}
+	// AUDIT 14b: the mirror side - a raw_number STRING keeps its bare spelling
+	// (pinning it would strip the flag it already has), and an over-precise
+	// decimal is pinned for a plain string / bare for a raw one.
+	{
+		asvJSON j;
+		ASSERT(j.parse(std::string(R"({"raw":99999999999999999999999,"plain":"99999999999999999999999",)"
+		           R"("dover":0.428571428571428554,"dplain":"0.428571428571428554"})")));
+		const asvJSONValue* raw = j.getRoot()->get("raw");
+		ASSERT(raw && raw->type == asvJSONValue::STRING && raw->raw_number);
+		std::string xml = j.toXML();
+		ASSERT(xml.find("<raw>99999999999999999999999</raw>") != std::string::npos);
+		ASSERT(xml.find("<plain type=\"string\">99999999999999999999999</plain>") != std::string::npos);
+		ASSERT(xml.find("<dover>0.428571428571428554</dover>") != std::string::npos);
+		ASSERT(xml.find("<dplain type=\"string\">0.428571428571428554</dplain>") != std::string::npos);
+		asvJSON j2;
+		ASSERT(j2.fromXML(xml));
+		ASSERT(*j2.getRoot() == *j.getRoot());
+		std::string xml2 = j2.toXML();
+		ASSERT(xml2 == xml);   // byte fixed point from round 1
 	}
 	// AUDIT REGRESSION A: a SINGLE-element array [1] must round-trip through
 	// toXML -> fromXML without degrading into a plain {item: 1} object. The
@@ -29554,20 +29583,26 @@ TEST(testINISpecialValues) {
     ASSERT(v != nullptr && v->type == asvJSONValue::STRING);
     ASSERT_EQ(std::string(v->getString()), "AAH+/w==");
   }
-  // 6. OBJECTID: the 12 bytes as a 24-hex STRING. The text is bare: it carries
-  //    no character from iniNeedsQuotes() and re-reads as the same STRING, so
-  //    quoting it would make enc(decode(enc(t))) differ from enc(t).
+  // 6. OBJECTID: the 12 bytes as a 24-hex STRING. This particular hex happens
+  //    to be all decimal digits, and 24 digits overflow int64, so the bare
+  //    spelling would re-read as STRING + raw_number - a flag the source never
+  //    had (raw_number is part of value identity, wave 61). The encoder quotes
+  //    it, like CSV's csvCell does for the same shape, and the quoted form
+  //    re-reads as the plain STRING. A node that already carries the flag is
+  //    still written bare - that spelling is what restores it.
   {
     auto doc = asvJSONValue::makeObject();
     doc->obj->emplace("oid", asvJSONValue::makeObjectId("0123456789ab"));
     std::string ini;
     doc->toINI(ini);
-    ASSERT(ini.find("oid = 303132333435363738396162\n") != std::string::npos);
+    ASSERT(ini.find("oid = \"303132333435363738396162\"\n") != std::string::npos);
     asvJSON back;
     ASSERT(back.fromINI(ini));
     auto* v = back.getRoot()->get("oid");
-    ASSERT(v != nullptr && v->type == asvJSONValue::STRING);
+    ASSERT(v != nullptr && v->type == asvJSONValue::STRING && !v->raw_number);
     ASSERT_EQ(std::string(v->getString()), "303132333435363738396162");
+    std::string ini2 = back.toINI();
+    ASSERT_EQ(ini2, ini);   // byte fixed point from round 1
   }
   // 7. REGEX: the pattern text only (options after the NUL dropped, like
   //    CSV/bencode/plist), quoted. makeRegex("\\d+","gi") stores "\\d+\0gi".
@@ -38896,6 +38931,153 @@ TEST(testOverPreciseLiteralIdentity) {
   }
 }
 
+TEST(testXmlSvgStringIdentity) {
+  // toXML() pins a STRING whose bare element text the shared decoder would
+  // re-detect as another type (type="string"); toSVG() decodes through that same
+  // parser but NEVER emitted the pin, so {"k":"5"} came back {"k":5} and
+  // {"k":"true"} a BOOL (probe sw135). The pin decision must also know the
+  // SOURCE node's raw_number flag: xmlDetectValue restores STRING + raw_number
+  // for an int64-overflow digit run and for a decimal with more significant
+  // digits than a double holds exactly (the wave-63 rule), so a raw node has to
+  // stay BARE (a pin would strip the flag it already has) while a plain string
+  // holding the same text has to be PINNED (bare, it would gain one). raw_number
+  // is part of value identity (wave 61).
+  const char* TEXTS[] = { "5", "3.5", "true", "null", "TRUE", "1e5", "", "-",
+                          "007", "1e999", "+5", "12:30",
+                          "18446744073709551615", "0.428571428571428554",
+                          "0.42857142857142855" };
+  for (int svgRound = 0; svgRound < 2; ++svgRound) {
+    const char* nm = svgRound ? "SVG" : "XML";
+    for (const char* t : TEXTS) {
+      asvJSON src;
+      std::string jdoc = std::string("{\"k\":\"") + t + "\"}";
+      ASSERT_MSG(src.parse(std::string_view(jdoc)), jdoc.c_str());
+      std::string e1 = svgRound ? src.toSVG() : src.toXML();
+      asvJSON j1;
+      std::string m = std::string(nm) + ": rejected its own output for [\"" + t + "\"] [" + e1 + "]";
+      ASSERT_MSG(svgRound ? j1.fromSVG(e1) : j1.fromXML(e1), m.c_str());
+      const asvJSONValue* got = j1.getRoot()->get("k");
+      if (!got) { const asvJSONValue* s = j1.getRoot()->get("svg"); if (s) got = s->get("k"); }
+      std::string m2 = std::string(nm) + ": the string [" + t + "] was re-typed: src=" +
+                       std::string(asvJSONValue::typeToString(src.getRoot()->get("k")->type)) +
+                       " got=" + (got ? std::string(asvJSONValue::typeToString(got->type)) : std::string("<absent>"));
+      ASSERT_MSG(got && *got == *src.getRoot()->get("k"), m2.c_str());
+      std::string e2 = svgRound ? j1.toSVG() : j1.toXML();
+      std::string m3 = std::string(nm) + ": not a byte fixed point for [\"" + t + "\"] [" + e1 + "] vs [" + e2 + "]";
+      ASSERT_MSG(e2 == e1, m3.c_str());
+    }
+  }
+  // The pin is in the markup, and only where the decoder would re-detect.
+  {
+    asvJSON j;
+    ASSERT(j.parse(std::string_view(R"({"n":"5","b":"true","z":"007","o":"18446744073709551615"})")));
+    std::string xml = j.toXML(), svg = j.toSVG();
+    ASSERT(xml.find("<n type=\"string\">5</n>") != std::string::npos);
+    ASSERT(xml.find("<b type=\"string\">true</b>") != std::string::npos);
+    ASSERT(xml.find("<z>007</z>") != std::string::npos);          // already a plain STRING
+    ASSERT(xml.find("<o type=\"string\">18446744073709551615</o>") != std::string::npos);
+    ASSERT(svg.find("<n type=\"string\">5</n>") != std::string::npos);
+    ASSERT(svg.find("<b type=\"string\">true</b>") != std::string::npos);
+    ASSERT(svg.find("<z>007</z>") != std::string::npos);
+    ASSERT(svg.find("<o type=\"string\">18446744073709551615</o>") != std::string::npos);
+  }
+  // Array items, mixed #text and the scalar-root wrapper carry the same pin.
+  {
+    asvJSON j;
+    ASSERT(j.parse(std::string_view(R"({"xs":["5","x"]})")));
+    std::string xml = j.toXML();
+    ASSERT(xml.find("<item type=\"string\">5</item>") != std::string::npos);
+    ASSERT(xml.find("<item>x</item>") != std::string::npos);
+    asvJSON j2;
+    ASSERT(j2.fromXML(xml));
+    ASSERT(*j2.getRoot() == *j.getRoot());
+  }
+  {
+    asvJSON j;
+    ASSERT(j.parse(std::string_view(R"({"e":{"#text":"1e5","c":1}})")));
+    std::string xml = j.toXML(), svg = j.toSVG();
+    ASSERT(xml.find(" type=\"string\">1e5") != std::string::npos);
+    ASSERT(svg.find(" type=\"string\">1e5") != std::string::npos);
+    asvJSON x, s;
+    ASSERT(x.fromXML(xml));
+    ASSERT(*x.getRoot() == *j.getRoot());
+    ASSERT(s.fromSVG(svg));
+    const asvJSONValue* se = s.getRoot()->get("svg");
+    if (se) se = se->get("e");
+    const asvJSONValue* je = j.getRoot()->get("e");
+    ASSERT(se && je && *se == *je);
+  }
+  {
+    // scalar root: the <root> wrapper must pin the type in both formats
+    asvJSON j;
+    ASSERT(j.parse(std::string_view("\"true\"")));
+    std::string xml = j.toXML();
+    ASSERT(xml.find("<root type=\"string\">true</root>") != std::string::npos);
+    asvJSON x;
+    ASSERT(x.fromXML(xml));
+    const asvJSONValue* xr = x.getRoot()->get("root");
+    ASSERT(xr && xr->type == asvJSONValue::STRING && xr->str_data == "true");
+  }
+  // The decoder half of the wave-63 rule: an over-precise decimal in element
+  // text keeps its EXACT text as a raw_number STRING (typing it would re-render
+  // a different literal on the next encode), and an int64-overflow digit run
+  // already did.
+  {
+    asvJSON j;
+    ASSERT(j.fromXML(std::string_view("<a>0.428571428571428554</a><b>99999999999999999999999</b>")));
+    const asvJSONValue* a = j.getRoot()->get("a");
+    const asvJSONValue* b = j.getRoot()->get("b");
+    ASSERT(a && a->type == asvJSONValue::STRING && a->raw_number &&
+           a->str_data == "0.428571428571428554");
+    ASSERT(b && b->type == asvJSONValue::STRING && b->raw_number &&
+           b->str_data == "99999999999999999999999");
+    // and a raw node is written back BARE - no pin, no rewrite
+    std::string xml = j.toXML();
+    ASSERT(xml.find("<a>0.428571428571428554</a>") != std::string::npos);
+    ASSERT(xml.find("<b>99999999999999999999999</b>") != std::string::npos);
+    asvJSON j2;
+    ASSERT(j2.fromXML(xml));
+    ASSERT(*j2.getRoot() == *j.getRoot());
+  }
+  // INI / dotenv: the same identity rule the CSV encoder already follows
+  // (csvCell). A PLAIN string whose bare spelling would gain the flag is
+  // quoted; a raw node stays bare. Both are byte fixed points.
+  {
+    asvJSON j;
+    ASSERT(j.parse(std::string_view(R"({"plain":"18446744073709551615","raw":18446744073709551615,"d":"0.428571428571428554","n":"5"})")));
+    ASSERT(j.getRoot()->get("plain")->type == asvJSONValue::STRING && !j.getRoot()->get("plain")->raw_number);
+    ASSERT(j.getRoot()->get("raw")->raw_number);
+    std::string ini = j.toINI(), env = j.toDotenv();
+    ASSERT(ini.find("plain = \"18446744073709551615\"") != std::string::npos);
+    ASSERT(ini.find("raw = 18446744073709551615\n") != std::string::npos);
+    ASSERT(ini.find("d = \"0.428571428571428554\"") != std::string::npos);
+    ASSERT(ini.find("n = \"5\"") != std::string::npos);
+    ASSERT(env.find("plain=\"18446744073709551615\"") != std::string::npos);
+    ASSERT(env.find("raw=18446744073709551615\n") != std::string::npos);
+    asvJSON i1, d1;
+    ASSERT(i1.fromINI(ini));
+    ASSERT(d1.fromDotenv(env));
+    ASSERT(*i1.getRoot() == *j.getRoot());
+    ASSERT(*d1.getRoot() == *j.getRoot());
+    ASSERT_EQ(i1.toINI(), ini);
+    ASSERT_EQ(d1.toDotenv(), env);
+  }
+  // Java Properties has no quoting form at all: the re-typing there is a
+  // documented, unrecoverable loss (header limitation list) - pinned so it is
+  // never mistaken for a fixable bug, and so the TEXT still survives.
+  {
+    asvJSON j;
+    ASSERT(j.parse(std::string_view(R"({"v":"5"})")));
+    std::string prop = j.toJavaProp();
+    ASSERT(prop.find("v=5") != std::string::npos);
+    asvJSON j2;
+    ASSERT(j2.fromJavaProp(prop));
+    const asvJSONValue* v = j2.getRoot()->get("v");
+    ASSERT(v && v->type == asvJSONValue::INT);        // the documented loss
+    ASSERT_EQ(j2.toJavaProp(), prop);                 // the text is exact and stable
+  }
+}
+
 TEST(testADEEncoderMatrix) {
   // Probe sw130 walked the ADE WRITER (the wave-91 matrix pinned the reader):
   // every tree must reach a byte fixed point through
@@ -47297,6 +47479,7 @@ RUN(testSchemaJsonPointerRefs);
 	RUN(testJSONPathFilterDifferential);
 	RUN(testSetTransportMatrix);
 	RUN(testADEEncoderMatrix);
+	RUN(testXmlSvgStringIdentity);
 	RUN(testOverPreciseLiteralIdentity);
 	RUN(testJSONPathSyntaxErrorRollback);
 

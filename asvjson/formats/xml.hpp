@@ -9,6 +9,18 @@
 //   - <x/> and <x></x> parse identically; a lone type="..." attribute on an
 //     empty element pins the empty typed value (string/binary/array/object/
 //     extension), so both forms round-trip.
+//   - Bare element text re-detects its type (xmlDetectValue): "true" is a BOOL,
+//     "42" an INT, "3.5" a DOUBLE, and an int64-overflow digit run or a decimal
+//     with MORE significant digits than a double holds exactly comes back as a
+//     STRING with raw_number set (the wave-63 rule shared with core parse(),
+//     ADE and the INI/dotenv/JavaProp/CSV/TRON decoders - typing such a literal
+//     would re-render a DIFFERENT number on the next encode). The encoder
+//     mirrors that decision node-for-node through xmlNeedsStringType(text,
+//     rawNumber): it pins a STRING whose bare text would re-read as another
+//     type OR would gain the flag, and leaves a numeric literal that already
+//     carries the flag bare - that spelling is what restores it. raw_number is
+//     part of value identity (wave 61), so an unpinned plain "99999999999999999999999"
+//     came back a different node than the source.
 //   - Mixed content is pinned with an asv:xc="1" marker on output so #content
 //     arrays re-parse exactly (leading-text mixtures included). External XML
 //     is routed to #content only when any text follows an element: leading
@@ -183,7 +195,7 @@ inline std::string xmlDecodeEntities(std::string_view s) {
 
 
 // Forward declaration (defined alongside the decoder below)
-inline bool xmlNeedsStringType(std::string_view s);
+inline bool xmlNeedsStringType(std::string_view s, bool rawNumber = false);
 
 // Serialize a REGEX value as raw "pattern|options|" text for type="regex".
 // Never emit JSON-style quotes here -- the XML text body is raw content, so
@@ -322,7 +334,7 @@ inline void asvJSONValue::toXML(std::string& out, const std::string& name, int i
 			break;
 		}
 		case T::STRING:
-			if (xmlNeedsStringType(str_data))
+			if (xmlNeedsStringType(str_data, raw_number))
 				out += pad + "<" + xmlSanitizeElementName(name) + " type=\"string\">" + xmlEscapeContent(str_data) + "</" + xmlSanitizeElementName(name) + ">\n";
 			else
 				out += pad + "<" + xmlSanitizeElementName(name) + ">" + xmlEscapeContent(str_data) + "</" + xmlSanitizeElementName(name) + ">\n";
@@ -404,7 +416,7 @@ inline void asvJSONValue::toXML(std::string& out, const std::string& name, int i
 						} else if (childVal->type == asvJSONValue::STRING && childVal->str_data.empty()) {
 							out += "<" + safeChildName + "/>";
 						} else if (childVal->type == asvJSONValue::STRING) {
-							if (xmlNeedsStringType(childVal->str_data))
+							if (xmlNeedsStringType(childVal->str_data, childVal->raw_number))
 								out += "<" + safeChildName + " type=\"string\">" + xmlEscapeContent(childVal->str_data) + "</" + safeChildName + ">";
 							else
 								out += "<" + safeChildName + ">" + xmlEscapeContent(childVal->str_data) + "</" + safeChildName + ">";
@@ -476,7 +488,7 @@ inline void asvJSONValue::toXML(std::string& out, const std::string& name, int i
 				// collided on the same attribute name); it no longer does,
 				// since user @type is written as asv:ut.
 				if (textIt->second->type == asvJSONValue::STRING &&
-				    xmlNeedsStringType(textIt->second->str_data))
+				    xmlNeedsStringType(textIt->second->str_data, textIt->second->raw_number))
 					out += " type=\"string\"";
 				out += ">";
 				auto& tv = textIt->second;
@@ -527,7 +539,7 @@ inline void asvJSONValue::toXML(std::string& out, const std::string& name, int i
 			if (arr->size() == 1) out += " asv:arr=\"1\"";
 			out += ">\n";
 			for (const auto& item : *arr) {
-				if (item->type == asvJSONValue::STRING && xmlNeedsStringType(item->str_data))
+				if (item->type == asvJSONValue::STRING && xmlNeedsStringType(item->str_data, item->raw_number))
 					out += pad + "  <item type=\"string\">" + xmlEscapeContent(item->str_data) + "</item>\n";
 				else if (item->type == asvJSONValue::OBJECT || item->type == asvJSONValue::ARRAY) {
 					item->toXML(out, "item", indent + 1, depth + 1);
@@ -650,9 +662,10 @@ inline std::unique_ptr<asvJSONValue> xmlDetectValue(std::string_view s) {
 				return r;
 			}
 			double d;
+			bool parsedDouble = false;
 #if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L && (!defined(__GLIBCXX__) || (defined(_GLIBCXX_RELEASE) && _GLIBCXX_RELEASE >= 11))
 			auto [ptr2, ec2] = std::from_chars(s.data(), s.data() + s.size(), d);
-			if (ec2 == std::errc() && ptr2 == s.data() + s.size()) return asvJSONValue::makeDouble(d);
+			parsedDouble = (ec2 == std::errc() && ptr2 == s.data() + s.size());
 #else
 			// Fallback for toolchains without locale-independent from_chars:
 			// strtod respects LC_NUMERIC, so a comma-decimal locale would
@@ -661,8 +674,23 @@ inline std::unique_ptr<asvJSONValue> xmlDetectValue(std::string_view s) {
 			std::string tmp(s);
 			char* end; errno = 0;
 			d = asvStrtod(tmp.c_str(), &end);
-			if (errno != ERANGE && end == tmp.c_str() + tmp.size()) return asvJSONValue::makeDouble(d);
+			parsedDouble = (errno != ERANGE && end == tmp.c_str() + tmp.size());
 #endif
+			if (parsedDouble) {
+				// Wave-63 rule (core parse, ADE, and the INI/dotenv/JavaProp/
+				// CSV/TRON decoders): a decimal with MORE significant digits
+				// than a double holds exactly must stay a raw_number STRING -
+				// typing it re-renders a DIFFERENT literal (0.428571428571428554
+				// -> 0.42857142857142855), so the document stops surviving its
+				// own round trip.
+				if (asvJSONValue::countSigDigits(s.data(), s.size()) >
+				    static_cast<size_t>(asvJSONValue::MAX_DOUBLE_SIG_DIGITS)) {
+					auto r = xmlMakeString(s.data(), s.size());
+					r->raw_number = true;
+					return r;
+				}
+				return asvJSONValue::makeDouble(d);
+			}
 		}
 	}
 	return xmlMakeString(s.data(), s.size());
@@ -676,11 +704,26 @@ inline std::unique_ptr<asvJSONValue> xmlNonNull(std::unique_ptr<asvJSONValue> v)
 	return v;
 }
 
-// true when a STRING needs a type="string" annotation on output so that a
-// re-parse preserves STRING rather than re-detecting a number/bool/null.
-// Pure textual mirror of xmlDetectValue's type decision -- deliberately no
-// node allocation (this runs once per string element on output).
-inline bool xmlNeedsStringType(std::string_view s) {
+// true when a STRING must carry the type="string" annotation on output, so that
+// a re-parse yields the SAME node: the same type AND the same raw_number flag
+// (the flag is part of value identity, wave 61). `rawNumber` is the SOURCE
+// node's flag - the decoder answers differently per shape, and the encoder must
+// mirror it exactly:
+//   - a bare digit run past int64, and a bare decimal with more significant
+//     digits than DBL_DECIMAL_DIG, read back as STRING + raw_number (the
+//     wave-63 guard in xmlDetectValue): a PLAIN string holding that text must
+//     be pinned (unpinned it would GAIN the flag), a raw literal must stay bare
+//     (bare decodes back to exactly STRING + raw_number);
+//   - a bare well-formed double that fits reads back as DOUBLE, so any STRING
+//     must be pinned;
+//   - a numeric-looking text the decoder keeps as a PLAIN STRING ("007",
+//     "1e999", "+5") already matches a plain string, and the annotation cannot
+//     restore a raw node's flag (type="string" yields a PLAIN string too), so
+//     those stay unpinned: the flag drift is documented, never bought with an
+//     unstable spelling.
+// Pure textual mirror of xmlDetectValue's decision -- deliberately no node
+// allocation (this runs once per string element on output).
+inline bool xmlNeedsStringType(std::string_view s, bool rawNumber) {
 	if (s.empty()) return true; // xmlDetectValue("") -> null
 	if (s == "true" || s == "TRUE" || s == "false" || s == "FALSE" || s == "null" || s == "NULL") return true;
 	if (!s.empty() && (s[0] == '-' || (s[0] >= '0' && s[0] <= '9'))) {
@@ -688,7 +731,8 @@ inline bool xmlNeedsStringType(std::string_view s) {
 		bool leadZero = false;
 		if (s.size() > 1 && s[0] == '0' && s[1] >= '0' && s[1] <= '9') leadZero = true;
 		else if (s.size() > 2 && s[0] == '-' && s[1] == '0' && s[2] >= '0' && s[2] <= '9') leadZero = true;
-		if (!leadZero) {
+		if (leadZero) return false;  // decoder: plain STRING, matches a plain source
+		{
 			long long v;
 			auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
 			if (ec == std::errc() && ptr == s.data() + s.size()) return true; // INT
@@ -696,12 +740,14 @@ inline bool xmlNeedsStringType(std::string_view s) {
 			const char* p0 = (s[0] == '-') ? s.data() + 1 : s.data();
 			for (const char* p = p0; p < s.data() + s.size(); ++p)
 				if (*p < '0' || *p > '9') { allDigits = false; break; }
-			if (allDigits) return false; // overflow literal -> STRING (raw_number)
+			// overflow literal -> STRING (raw_number): bare is right for a raw node
+			if (allDigits) return !rawNumber;
+			bool dblOk = false;
 #if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L && (!defined(__GLIBCXX__) || (defined(_GLIBCXX_RELEASE) && _GLIBCXX_RELEASE >= 11))
 			double dv = 0.0;
 			auto [ptr2, ec2] = std::from_chars(s.data(), s.data() + s.size(), dv);
 			(void)dv; // only the error code matters here, the value is not read
-			if (ec2 == std::errc() && ptr2 == s.data() + s.size()) return true; // DOUBLE
+			dblOk = (ec2 == std::errc() && ptr2 == s.data() + s.size());
 #else
 			// Same LC_NUMERIC caveat as xmlDetectValue: strtod respects
 			// the current locale, so a comma-decimal environment would
@@ -710,11 +756,23 @@ inline bool xmlNeedsStringType(std::string_view s) {
 			char* end; errno = 0;
 			double dv = asvStrtod(tmp.c_str(), &end);
 			(void)dv; // only the error code matters here, the value is not read
-			if (errno != ERANGE && end == tmp.c_str() + tmp.size()) return true; // DOUBLE
+			dblOk = (errno != ERANGE && end == tmp.c_str() + tmp.size());
 #endif
+			if (dblOk) {
+				// the decoder's wave-63 guard keeps an over-precise decimal as
+				// STRING + raw_number - mirror it, or the encoder pins a node the
+				// decoder would have restored exactly (and vice versa)
+				if (asvJSONValue::countSigDigits(s.data(), s.size()) >
+				    static_cast<size_t>(asvJSONValue::MAX_DOUBLE_SIG_DIGITS))
+					return !rawNumber;
+				return true; // DOUBLE
+			}
+			// numeric-looking but not parsable ("1e999"): the decoder yields a
+			// plain STRING, which matches a plain source unpinned
+			return false;
 		}
 	}
-	return false;
+	return false;   // any other text: the decoder yields a plain STRING
 }
 
 // Build the value for an element with empty content. <x/> and <x></x> are the

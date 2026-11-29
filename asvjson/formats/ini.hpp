@@ -435,12 +435,17 @@ inline void iniFormatVal(const asvJSONValue* v, std::string& out) {
       else {
         auto bare = iniParseVal(std::string(sv), false);
         if (bare && bare->type != T::STRING) needsQuotes = true;
-        // NOTE (documented drift, wave 107 axis 17): a bare text that re-reads
-        // as a STRING but gains the raw_number flag (an int64-overflow literal,
-        // e.g. an all-digit OBJECTID hex) is deliberately left unquoted - the
-        // degraded special types (OBJECTID's 24-hex, the base64 payloads) are
-        // pinned in that bare form, and the TEXT survives either way; only the
-        // flag differs, the same drift class merge() documents for $set.
+        // A text that re-reads as a STRING but GAINS the raw_number flag (an
+        // int64-overflow digit run, an over-precise decimal) is quoted too:
+        // raw_number is part of value identity (wave 61), so leaving it bare
+        // turned a plain STRING member into a different node through
+        // operator== (probe sw135). Quoting costs nothing - the quoted form
+        // re-reads as a plain STRING, so the encoding is a fixed point. A node
+        // that already carries the flag stays bare (that spelling is what
+        // restores it). This is the rule the CSV encoder (csvCell) already
+        // followed; it is also why a degraded OBJECTID whose 24-hex text happens
+        // to be all decimal digits is written quoted (probe sw135, axis 19).
+        else if (bare && bare->raw_number) needsQuotes = true;
       }
     }
     if (needsQuotes) {
