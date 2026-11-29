@@ -14460,6 +14460,129 @@ TEST(testProtobufTextRootGuards) {
   }
 }
 
+TEST(testSexprFeatureMatrix) {
+  // Wave 106 axis 8 (probe sw123): the s-expression module walked end-to-end
+  // (encoder spellings, marker bytes, escapes, the object/list heuristic,
+  // depth degradation). The code was clean; this pins the rules.
+  {
+    asvJSON j;
+    // Atoms and typing; quoted numish stays STRING; a 400-style overflow
+    // literal keeps its text (raw_number flag does not survive the format).
+    ASSERT(j.fromSexpr("42"));   ASSERT(j.getRoot()->type == asvJSONValue::INT);
+    ASSERT(j.fromSexpr("1.0"));  ASSERT(j.getRoot()->type == asvJSONValue::DOUBLE);
+    ASSERT(j.fromSexpr("1e3"));  ASSERT(j.getRoot()->type == asvJSONValue::DOUBLE);
+    ASSERT(j.fromSexpr("\"42\"")); ASSERT(j.getRoot()->type == asvJSONValue::STRING);
+    ASSERT(j.fromSexpr("#t"));   ASSERT(j.getRoot()->type == asvJSONValue::BOOL_VAL);
+    ASSERT(j.fromSexpr("nil"));  ASSERT(j.getRoot()->type == asvJSONValue::NULL_VAL);
+    ASSERT(j.fromSexpr("abc"));  // bare symbol -> string value in data position
+    // Escape handling: \n \t \uXXXX decode; a truncated \u00 or a lone
+    // surrogate escape is KEPT VERBATIM (the emitLiteral stop-at-non-hex
+    // rule; no invalid UTF-8 is ever written into str_data).
+    ASSERT(j.fromSexpr("\"a\\nb\\tc\\u0041\""));
+    ASSERT_EQ(j.getRoot()->getStringView(), std::string_view("a\nb\tcA"));
+    ASSERT(j.fromSexpr("\"\\u00\""));
+    ASSERT_EQ(j.getRoot()->getStringView(), std::string_view("\\u00"));
+    ASSERT(j.fromSexpr("\"\\uD800\""));
+    ASSERT_EQ(j.getRoot()->getStringView(), std::string_view("\\uD800"));
+    ASSERT(j.fromSexpr("\"\\x41\""));   // no \x escapes: verbatim text
+    ASSERT_EQ(j.getRoot()->getStringView(), std::string_view("\\x41"));
+    // Comments to EOL; a ';' inside a quoted string is data.
+    ASSERT(j.fromSexpr("; c\n42"));
+    ASSERT(j.fromSexpr("(1 ;c\n 2)"));
+    ASSERT(j.getRoot()->size() == 2);
+    ASSERT(j.fromSexpr("\"a;b\""));
+  }
+  {
+    // The object/list heuristic (documented): odd group -> list, even group
+    // with key-type initials -> object, the symbol-start fallback
+    // {key:[values]}; the bare-']' leniency (']' is a symbol byte).
+    asvJSON j;
+    ASSERT(j.fromSexpr("(a 1 2)"));
+    ASSERT(j.getRoot()->hasKey("a"));                    // fallback object
+    ASSERT(j.fromSexpr("(a 1 b 2)"));
+    ASSERT(j.getRoot()->get("b")->getInt() == 2);
+    ASSERT(j.fromSexpr("(() {})"));                     // the documented empty-object spelling
+    asvJSON bad;
+    ASSERT(!bad.fromSexpr("(1 2"));
+    ASSERT(!bad.fromSexpr("(1))"));
+    ASSERT(!bad.fromSexpr(""));
+    ASSERT(j.fromSexpr("]"));                           // bare ] is a symbol
+    ASSERT_EQ(j.toSexpr(), std::string("\"]\""));
+    // Braces are NOT s-expression syntax: a JSON envelope decodes as
+    // trailing tokens (the format's own CUSTOM_TAG form is the marked
+    // paren group below).
+    ASSERT(!bad.fromSexpr("{\"$oid\":\"0123456789abcdef01234567\"}"));
+    // Marker bytes (the control-byte protocol the header documents):
+    // 0x01 marks a QUOTED object key, 0x02 marks a list that would
+    // otherwise re-read as an object.
+    std::string keyMark = std::string("(\"") + static_cast<char>(0x01) + "k\" 1)";
+    ASSERT(j.fromSexpr(keyMark));
+    ASSERT(j.getRoot()->get("k")->getInt() == 1);
+    std::string arrMark = std::string("(") + static_cast<char>(0x02) + " 1 2 3 4)";
+    ASSERT(j.fromSexpr(arrMark));
+    ASSERT(j.getRoot()->type == asvJSONValue::ARRAY);
+    ASSERT(j.getRoot()->size() == 4);
+    // CUSTOM_TAG rides the Extended-JSON convention as a marked group.
+    std::string cust = std::string("(\"") + static_cast<char>(0x01) + "$customTag\" (\""
+                     + static_cast<char>(0x01) + "name\" \"t\" \"" + static_cast<char>(0x01)
+                     + "value\" 1))";
+    ASSERT(j.fromSexpr(cust));
+    ASSERT(j.getRoot()->type == asvJSONValue::CUSTOM_TAG);
+  }
+  {
+    // Depth: the DECODER caps at 48 levels with the named error; the ENCODER
+    // never throws - a deeper programmatic tree degrades to the nil sentinel
+    // and reaches a byte fixed point (documented design).
+    auto chain = [](int n) {
+      std::string s(static_cast<size_t>(n), '(');
+      s += "1";
+      s.append(static_cast<size_t>(n), ')');
+      return s;
+    };
+    asvJSON j;
+    ASSERT(j.fromSexpr(chain(48)));
+    asvJSON bad;
+    ASSERT(!bad.fromSexpr(chain(49)));
+    ASSERT(!bad.getLastError().empty());
+    std::unique_ptr<asvJSONValue> cur = asvJSONValue::makeInt(1);
+    for (int i = 0; i < 2000 && cur; ++i) {
+      auto a = asvJSONValue::makeArray();
+      a->arr->push_back(std::move(cur));
+      cur = std::move(a);
+    }
+    asvJSON deep;
+    deep.setRoot(std::move(cur));
+    std::string e1;
+    bool encThrew = false;
+    try { e1 = deep.toSexpr(); } catch (...) { encThrew = true; }
+    ASSERT(!encThrew);                             // the never-throws promise
+    asvJSON back;
+    ASSERT(back.fromSexpr(e1));                    // degrades to nil past MAX
+    ASSERT_EQ(back.toSexpr(), e1);                 // fixed point
+  }
+  {
+    // Encoder spellings pinned from JSON fixtures: the array mark only on the
+    // ambiguous even-scalar forms, quotes around nil/#t/bracket strings,
+    // values STARTING with a marker byte escape as \u0001/\u0002, and the
+    // -0.0 sign survives the double rendering.
+    asvJSON j;
+    ASSERT(j.parse("[1,2,3,4]"));
+    std::string e = j.toSexpr();
+    ASSERT_EQ(e, std::string(std::string("(") + static_cast<char>(0x02) + " 1 2 3 4)"));
+    asvJSON k;
+    ASSERT(k.fromSexpr(e));
+    ASSERT(*j.getRoot() == *k.getRoot());
+    ASSERT(j.parse("[\"a\",\"b\"]"));              // odd-safe 2-item quoted: no mark
+    ASSERT_EQ(j.toSexpr(), std::string("(\"a\" \"b\")"));
+    ASSERT(j.parse("\"nil\""));
+    ASSERT_EQ(j.toSexpr(), std::string("\"nil\""));
+    ASSERT(j.parse("[\"\\u0001x\"]"));
+    ASSERT_EQ(j.toSexpr(), std::string("(\"\\u0001x\")"));   // escaped, not raw
+    ASSERT(j.parse("-0.0"));
+    ASSERT_EQ(j.toSexpr(), std::string("-0.0"));
+  }
+}
+
 TEST(testSexprHeuristicTable) {
   // Probe sw82 verdicts: the object/list heuristic pinned per rule
   // (odd -> list; 2-item object ONLY for a bare symbol key; 4+ even
@@ -45844,6 +45967,7 @@ RUN(testDiffSpecialTypeTransport);
 RUN(testLineEndingPolicy);
 RUN(testProtobufTextRootGuards);
 RUN(testSexprHeuristicTable);
+	RUN(testSexprFeatureMatrix);
 RUN(testGoonFeatureMatrix);
 RUN(testGoonTabularHeaderConsistency);
 RUN(testGOONExtras);
