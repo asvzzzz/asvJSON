@@ -45,6 +45,16 @@
 //   - A comment that follows the LAST enumerator (inside the braces) is
 //     attached to that enumerator as its trailing comment - the enum is a
 //     type, it has no node of its own to hold a "closing" comment.
+//   - A FILE-SCOPE variable binds only to built-in types (`int a, b;` ->
+//     defaults), the documented initializer forms (`int g = 5;`), and the
+//     INLINE declarator of a definition (`enum E { A, B } e;`). A separate
+//     declaration naming an enum TAG or a typedef alias (`enum E {...}; E e;`
+//     or `typedef enum E {...} A; A x;`) does not materialize the variable -
+//     with nothing else in the file the reader reports "cpp: no type
+//     declarations found" (a named error, never invented data). Same shape
+//     for file-scope BRACE init (`int a{1, 2};`): the global scan knows the
+//     `=` and array forms only; brace-init scalars are handled at MEMBER
+//     level. (wave 106 probe sw127 pinned these verdicts.)
 
 #include "../core.hpp"
 

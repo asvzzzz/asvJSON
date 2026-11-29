@@ -26699,6 +26699,115 @@ TEST(testFromCppAudit3) {
   }
 }
 
+TEST(testCppFeatureMatrix) {
+  // Wave 106 axis 12 (probe sw127): the fromCpp reader walked against every
+  // documented rule family. The code was clean; one doc-truth addition
+  // (file-scope variable binding forms, now in Known limitations).
+  {
+    asvJSON j;
+    // A declared struct drives the root: {"Name": {...}}; globals-only files
+    // produce the flat object of those variables.
+    ASSERT(j.fromCpp("struct S { int a; double b; };"));
+    ASSERT(j.getRoot()->get("S")->get("a")->type == asvJSONValue::INT);
+    ASSERT(j.getRoot()->get("S")->get("b")->type == asvJSONValue::DOUBLE);
+    ASSERT(j.fromCpp("int g = 5;"));
+    ASSERT(j.getRoot()->get("g")->getInt() == 5);
+    ASSERT(j.fromCpp("int g[3] = {1,2,3};"));
+    ASSERT(j.getRoot()->get("g")->size() == 3);
+    ASSERT(j.fromCpp("int a, b;"));            // bare built-in globals bind
+    ASSERT(j.getRoot()->hasKey("a") && j.getRoot()->hasKey("b"));
+    // C++ literals: separators, radices, suffixes, string/char forms.
+    ASSERT(j.fromCpp("int g = 1'000'000;"));
+    ASSERT(j.getRoot()->get("g")->getInt() == 1000000);
+    ASSERT(j.fromCpp("int g = 0b101;"));
+    ASSERT(j.getRoot()->get("g")->getInt() == 5);
+    ASSERT(j.fromCpp("int g = 0xFF;"));
+    ASSERT(j.getRoot()->get("g")->getInt() == 255);
+    ASSERT(j.fromCpp("double g = 1.5f;"));
+    ASSERT(j.getRoot()->get("g")->getDouble() == 1.5);
+    ASSERT(j.fromCpp("struct S { const char* a = L\"w\"; const char* b = u8\"x\"; };"));
+    ASSERT_EQ(j.getRoot()->get("S")->get("a")->getStringView(), std::string_view("w"));
+    ASSERT(j.fromCpp("struct S { const char* a = \"a\" \"b\"; };"));
+    ASSERT_EQ(j.getRoot()->get("S")->get("a")->getStringView(), std::string_view("ab"));
+    ASSERT(j.fromCpp("struct S { const char* r = R\"delim(a(b)c)delim\"; };"));
+    ASSERT_EQ(j.getRoot()->get("S")->get("r")->getStringView(), std::string_view("a(b)c"));
+    ASSERT(j.fromCpp("struct S { char c = 'A'; };"));
+    ASSERT_EQ(j.getRoot()->get("S")->get("c")->getStringView(), std::string_view("A"));
+    ASSERT(j.fromCpp("struct S { int \xD0\xBA\xD0\xBB\xD1\x8E\xD1\x87; };"));  // UTF-8 ident
+    ASSERT(j.getRoot()->get("S")->hasKey("\xD0\xBA\xD0\xBB\xD1\x8E\xD1\x87"));
+  }
+  {
+    asvJSON j;
+    // Enums: inline declarator binds; a member of enum type gets the variant
+    // map; a typedef alias resolves through to it.
+    ASSERT(j.fromCpp("enum E { A, B } e;"));
+    ASSERT(j.getRoot()->get("e")->type == asvJSONValue::ARRAY);
+    ASSERT(j.fromCpp("enum E { A, B } e = A;"));
+    ASSERT_EQ(j.getRoot()->get("e")->getStringView(), std::string_view("A"));
+    ASSERT(j.fromCpp("struct S { enum E { A, B } e; };"));
+    ASSERT(j.getRoot()->get("S")->get("e")->size() == 2);
+    ASSERT(j.fromCpp("typedef enum E { A, B } Alias; struct S { Alias m; };"));
+    ASSERT(j.getRoot()->get("S")->get("m")->size() == 2);
+    // Documented limitation (now in the header): a SEPARATE enum-typed or
+    // alias-typed file variable, and file-scope BRACE init, are named
+    // rejects - no invented data.
+    asvJSON bad;
+    ASSERT(!bad.fromCpp("enum class R { lo, hi }; R r;"));
+    ASSERT_EQ(bad.getLastError(), std::string("cpp: no type declarations found"));
+    ASSERT(!bad.fromCpp("typedef enum E { A, B } Alias; Alias x;"));
+    ASSERT(!bad.fromCpp("int a{1, 2};"));
+  }
+  {
+    asvJSON j;
+    // Function-pointer member survives; methods/deleted operators are
+    // declarations, not fields.
+    ASSERT(j.fromCpp("struct S { int (*fp)(); };"));
+    ASSERT(j.getRoot()->get("S")->hasKey("fp"));
+    ASSERT(j.fromCpp("struct S { void f(); int a; };"));
+    ASSERT(j.getRoot()->get("S")->size() == 1);
+    ASSERT(j.fromCpp("struct S { bool operator==(const S&); int a; };"));
+    ASSERT(j.getRoot()->get("S")->size() == 1);
+    ASSERT(j.fromCpp("struct S { void f() = default; void g() = delete; };"));
+    ASSERT(j.getRoot()->get("S")->size() == 0);
+    ASSERT(j.fromCpp("struct S { void f(void (*cb)(int)); int m; };"));
+    ASSERT(j.getRoot()->get("S")->hasKey("m"));
+  }
+  {
+    asvJSON j;
+    // Namespaces / extern "C" bodies are parsed, not discarded; the
+    // preprocessor understands #if with multi-digit zero and #ifdef names
+    // ending at a comment.
+    ASSERT(j.fromCpp("namespace N { struct S { int a; }; }"));
+    ASSERT(j.getRoot()->get("S")->hasKey("a"));
+    ASSERT(j.fromCpp("extern \"C\" { struct T { int b; }; }"));
+    ASSERT(j.getRoot()->get("T")->hasKey("b"));
+    ASSERT(j.fromCpp("#if 00\nstruct A { int x; };\n#endif\nstruct B { int y; };"));
+    ASSERT(!j.getRoot()->hasKey("A"));
+    ASSERT(j.fromCpp("#ifdef FOO // c\nstruct A { int x; };\n#endif\nstruct B { int y; };"));
+    ASSERT(!j.getRoot()->hasKey("A"));
+    // Array dimensions: [2][3] = 2 rows of 3 (order preserved); a negative
+    // size is the named error.
+    ASSERT(j.fromCpp("struct S { int m[2][3]; };"));
+    ASSERT(j.getRoot()->get("S")->get("m")->size() == 2);
+    ASSERT(j.getRoot()->get("S")->get("m")->get((size_t)0)->size() == 3);
+    asvJSON bad;
+    ASSERT(!bad.fromCpp("struct S { int m[-1]; };"));
+    ASSERT(bad.getLastError().find("negative array size") != std::string::npos);
+  }
+  {
+    asvJSON bad;
+    // Degenerate inputs are named rejects with the contract hygiene.
+    ASSERT(!bad.fromCpp(""));
+    ASSERT(!bad.fromCpp("// nothing"));
+    ASSERT(!bad.fromCpp("@@@@@"));
+    ASSERT(bad.getRoot() == nullptr);
+    // A UTF-8 BOM is stripped (the lexer would glue it to `struct`).
+    asvJSON ok;
+    ASSERT(ok.fromCpp("\xEF\xBB\xBFstruct S { int a; };"));
+    ASSERT(ok.getRoot()->get("S")->hasKey("a"));
+  }
+}
+
 TEST(testCppReviewFixes) {
   // --- A. `= default` / `= delete` / pure virtual are functions, not members ---
   // `void foo() = default;` used to decode as a field named foo initialized to
@@ -46350,6 +46459,7 @@ RUN(testFromCppArraySizeGuard);
 RUN(testFromCppAudit2);
 RUN(testFromCppAudit3);
 RUN(testCppReviewFixes);
+	RUN(testCppFeatureMatrix);
 	RUN(testCppSecurityFixes);
 
 	std::cout << "\n--- JSON5 Serialization Tests ---\n";
