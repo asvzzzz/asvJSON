@@ -3672,11 +3672,16 @@ inline bool asvJSON::removeByPointer(std::string_view ptr) {
 // every level (the old plain clone kept them: {"a":{"b":null}} inserted into
 // {} produced {"a":{"b":null}}, not the RFC's {"a":{}}). Non-object values
 // (arrays included) are copied verbatim - a null inside an ARRAY is data.
+// A yaml_set OBJECT is copied verbatim too: its null members ARE the set
+// content (the envelope text is {"$set":["a","b"]}), not deletion commands -
+// stripping them destroyed the set (probe sw143: {"set":{"$set":["a","b"]}}
+// merged into {"keep":1} gave "set":{} and lost the flag).
 // Depth past MAX_NESTING_DEPTH drops the subtree (cloneValue returns null,
 // the same silent-degradation style as the OOM skips).
 inline std::unique_ptr<asvJSONValue> mergePatchInsert(const asvJSONValue* v, int depth) {
 	if (!v) return nullptr;
-	if (v->type != asvJSONValue::OBJECT || !v->obj || depth > static_cast<int>(asvJSONValue::MAX_NESTING_DEPTH))
+	if (v->type != asvJSONValue::OBJECT || !v->obj || v->yaml_set ||
+	    depth > static_cast<int>(asvJSONValue::MAX_NESTING_DEPTH))
 		return cloneValue(v);
 	auto o = asvJSONValue::makeObject();
 	if (!o) return nullptr;
@@ -3711,7 +3716,8 @@ inline bool mergePatchRecursive(asvJSONValue* target, const asvJSONValue* patch,
 			continue;
 		}
 		auto it = mapFind(*target->obj, k);
-		if (it != target->obj->end() && it->second->type == asvJSONValue::OBJECT && v->type == asvJSONValue::OBJECT) {
+		if (it != target->obj->end() && it->second->type == asvJSONValue::OBJECT &&
+		    v->type == asvJSONValue::OBJECT && !v->yaml_set) {
 			if (!mergePatchRecursive(it->second.get(), v.get(), depth + 1)) ok = false;
 		} else {
 			if (it == target->obj->end() && !asvJSONValue::checkObjectSize(target->obj->size() + 1)) { ok = false; continue; }
@@ -3741,13 +3747,21 @@ inline void asvJSON::merge(const asvJSON& other) {
 		if (c) { root = std::move(c); dirty_ = true; }
 		return;
 	}
+	if (patch->yaml_set) {
+		// The patch root is a set: an opaque value, replace wholesale (the
+		// member loop below would read its null-valued members as deletes).
+		auto c = cloneValue(patch);
+		if (c) { root = std::move(c); dirty_ = true; }
+		return;
+	}
 	for (const auto& [k, v] : *patch->obj) {
 		if (v->type == asvJSONValue::NULL_VAL) {
 			root->obj->erase(k);
 			continue;
 		}
 		auto it = mapFind(*root->obj, k);
-		if (it != root->obj->end() && it->second->type == asvJSONValue::OBJECT && v->type == asvJSONValue::OBJECT) {
+		if (it != root->obj->end() && it->second->type == asvJSONValue::OBJECT &&
+		    v->type == asvJSONValue::OBJECT && !v->yaml_set) {
 			if (!mergePatchRecursive(it->second.get(), v.get(), 0)) lastError = "merge: object too large";
 		} else {
 			if (it == root->obj->end() && !asvJSONValue::checkObjectSize(root->obj->size() + 1)) {
@@ -3771,6 +3785,13 @@ inline asvJSON asvJSON::applyMergePatch(const asvJSON& patch, int depth) const {
 		if (c) result.root = std::move(c);
 		return result;
 	}
+	if (p->yaml_set) {
+		// Root-level set: an opaque patch value, it REPLACES the document
+		// (same rule as merge(), see the mergePatchInsert comment).
+		auto c = cloneValue(p);
+		if (c) result.root = std::move(c);
+		return result;
+	}
 	if (!result.root || result.root->type != asvJSONValue::OBJECT || !result.root->obj) {
 		auto o = asvJSONValue::makeObject();
 		if (!o) return result;
@@ -3781,7 +3802,8 @@ inline asvJSON asvJSON::applyMergePatch(const asvJSON& patch, int depth) const {
 			if (result.root->obj) result.root->obj->erase(k);
 		} else {
 			auto it = mapFind(*result.root->obj, k);
-			if (it != result.root->obj->end() && it->second->type == asvJSONValue::OBJECT && v->type == asvJSONValue::OBJECT) {
+			if (it != result.root->obj->end() && it->second->type == asvJSONValue::OBJECT &&
+			    v->type == asvJSONValue::OBJECT && !v->yaml_set) {
 				if (!mergePatchRecursive(it->second.get(), v.get(), depth + 1)) result.lastError = "merge: object too large";
 			} else {
 				if (it == result.root->obj->end() && !asvJSONValue::checkObjectSize(result.root->obj->size() + 1)) {

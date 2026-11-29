@@ -39395,6 +39395,72 @@ TEST(testEmptyPatternRegexEnvelope) {
   }
 }
 
+TEST(testMergePatchOpaqueSets) {
+  // RFC 7396 merge with a yaml_set VALUE in the patch. The set's null-valued
+  // members ARE the set content (the text is {"$set":["a","b"]}) - they are
+  // NOT deletion commands. The old member-wise recursion destroyed the set:
+  // {"keep":1} + {"set":{"$set":["a","b"]}} gave "set":{} with the flag lost
+  // (probe sw143). A flagged set in a patch is an opaque value, like an array.
+  auto getSet = [](asvJSON& j, const char* k) -> const asvJSONValue* {
+    const asvJSONValue* v = j.getRoot() ? j.getRoot()->get(k) : nullptr;
+    return v;
+  };
+  {
+    asvJSON t, p;
+    ASSERT(t.parse(std::string_view(R"({"keep":1})")));
+    ASSERT(p.parse(std::string_view(R"({"set":{"$set":["a","b"]},"del":{"x":null}})")));
+    asvJSON m(t);
+    m.merge(p);
+    const asvJSONValue* s = getSet(m, "set");
+    ASSERT(s && s->type == asvJSONValue::OBJECT && s->yaml_set);
+    ASSERT_EQ(m.serialize(), std::string(R"({"keep":1,"set":{"$set":["a","b"]},"del":{}})"));
+    // the plain RFC null still deletes (the null INSIDE a plain patch object)
+    ASSERT(!m.getRoot()->get("del")->hasKey("x"));
+    // applyMergePatch agrees with merge on the same input
+    asvJSON a = t.applyMergePatch(p);
+    ASSERT(a.getRoot() && *a.getRoot() == *m.getRoot());
+  }
+  // A set patch value REPLACES a set target member wholesale - it must not
+  // null-erase the target's elements key by key.
+  {
+    asvJSON t, p;
+    ASSERT(t.parse(std::string_view(R"({"s":{"$set":["a","c"]}})")));
+    ASSERT(p.parse(std::string_view(R"({"s":{"$set":["b"]}})")));
+    asvJSON m(t);
+    m.merge(p);
+    const asvJSONValue* s = getSet(m, "s");
+    ASSERT(s && s->yaml_set);
+    ASSERT_EQ(m.serialize(), std::string(R"({"s":{"$set":["b"]}})"));
+  }
+  // An EMPTY set survives too ({"$set":[]} - zero members: the recursion used
+  // to see "nothing to merge" and emit a plain {}; the flag is the identity).
+  {
+    asvJSON t, p;
+    ASSERT(t.parse(std::string_view("{}")));
+    ASSERT(p.parse(std::string_view(R"({"e":{"$set":[]}})")));
+    asvJSON m(t);
+    m.merge(p);
+    const asvJSONValue* s = getSet(m, "e");
+    ASSERT(s && s->yaml_set);
+    ASSERT(s->obj && s->obj->empty());
+    // and it re-parses as the same flagged set (transport identity)
+    asvJSON back;
+    ASSERT(back.parse(std::string_view(m.serialize())));
+    ASSERT(*back.getRoot() == *m.getRoot());
+  }
+  // A plain (unflagged) object whose sole key is $set with NON-string values
+  // keeps the ordinary RFC merge semantics (the wave-79 strict rule).
+  {
+    asvJSON t, p;
+    ASSERT(t.parse(std::string_view(R"({"m":{"$set":[1,2]}})")));
+    ASSERT(p.parse(std::string_view(R"({"m":{"$set":[3],"k":null}})")));
+    asvJSON m(t);
+    m.merge(p);
+    std::string s = m.serialize();
+    ASSERT(s.find("$set") != std::string::npos);   // MongoDB operator: ordinary data
+    ASSERT(s.find("\"k\"") == std::string::npos);  // the null deleted the plain member
+  }
+}
 TEST(testADEEncoderMatrix) {
   // Probe sw130 walked the ADE WRITER (the wave-91 matrix pinned the reader):
   // every tree must reach a byte fixed point through
@@ -47800,6 +47866,7 @@ RUN(testSchemaJsonPointerRefs);
 	RUN(testFloat32TransportMatrix);
 	RUN(testCppCommentTransportNoGrowth);
 	RUN(testEmptyPatternRegexEnvelope);
+	RUN(testMergePatchOpaqueSets);
 	RUN(testOverPreciseLiteralIdentity);
 	RUN(testJSONPathSyntaxErrorRollback);
 
