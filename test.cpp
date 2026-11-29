@@ -21904,6 +21904,104 @@ TEST(testYAMLCoreMatrix) {
   }
 }
 
+TEST(testYAMLAdvancedMatrix) {
+  // Wave 106 axis 11 (probe sw126): the extended YAML feature surface -
+  // anchors, tags, sets/omap/pairs, complex keys, multi-doc. The code was
+  // clean; the pinned reading is the header's.
+  {
+    asvJSON j;
+    // Anchors: two-pass pre-scan, so a FORWARD alias resolves (the header
+    // rejects only SELF-referential cycles and undefined names); an anchored
+    // block child is stored resolved; alias text in a comment is data.
+    ASSERT(j.fromYAML("b: *x\na: &x 1"));
+    ASSERT(j.getRoot()->get("b")->getInt() == 1);
+    ASSERT(j.fromYAML("a: &m {k: 1}\nb: *m"));
+    ASSERT(j.getRoot()->get("b")->get("k")->getInt() == 1);
+    ASSERT(j.fromYAML("a: &x [1] # *x here\nb: 2"));
+    asvJSON bad;
+    ASSERT(!bad.fromYAML("b: *nope"));
+    ASSERT(bad.getLastError().find("undefined alias") != std::string::npos);
+    ASSERT(!bad.fromYAML("a: &x [1, *x]"));         // self-reference rejected
+    ASSERT(!bad.fromYAML("k: v # &fake 1\nb: *fake")); // anchor in comment: not registered
+  }
+  {
+    asvJSON j, bad;
+    // Core schema tags: !!str/!!int/!!null type; hex int; overflow is a
+    // NAMED error; bad !!binary stays a lossless envelope (wave 79 rule).
+    ASSERT(j.fromYAML("k: !!str 5"));
+    ASSERT(j.getRoot()->get("k")->type == asvJSONValue::STRING);
+    ASSERT(j.fromYAML("k: !!int 42"));
+    ASSERT(j.fromYAML("k: !!int 0x2A"));
+    ASSERT(j.getRoot()->get("k")->getInt() == 42);
+    ASSERT(!bad.fromYAML("k: !!int 99999999999999999999999999"));
+    ASSERT(bad.getLastError().find("overflow") != std::string::npos);
+    ASSERT(j.fromYAML("k: !!binary aGVsbG8="));
+    ASSERT(j.getRoot()->get("k")->type == asvJSONValue::BINARY);
+    ASSERT(j.fromYAML("k: !!binary !!!"));           // lossless envelope, NOT recognized
+    ASSERT(j.getRoot()->get("k")->type == asvJSONValue::OBJECT);  // (base64 member holds raw text, wave 79)
+    // !!set / !!omap / !!pairs in BOTH styles.
+    ASSERT(j.fromYAML("k: !!set {a, b, c}"));
+    ASSERT(j.getRoot()->get("k")->yaml_set);
+    ASSERT(j.fromYAML("k: !!set\n  - a\n  - b"));
+    ASSERT(j.getRoot()->get("k")->yaml_set);
+    ASSERT(j.fromYAML("k: !!omap [{a: 1}, {b: 2}]"));
+    ASSERT(j.getRoot()->get("k")->size() == 2);
+    ASSERT(j.fromYAML("k: !!omap\n  - a: 1\n  - b: 2"));
+    ASSERT(j.getRoot()->get("k")->size() == 2);
+    ASSERT(j.fromYAML("k: !!pairs\n  - a: 1\n  - a: 2"));   // duplicate KEYS kept
+    ASSERT(j.getRoot()->get("k")->size() == 2);
+  }
+  {
+    asvJSON j;
+    // Custom tags preserve name+value; verbatim and %TAG-resolved names ride
+    // the CUSTOM_TAG node.
+    ASSERT(j.fromYAML("k: !mytag {a: 1}"));
+    ASSERT(j.getRoot()->get("k")->type == asvJSONValue::CUSTOM_TAG);
+    ASSERT(j.fromYAML("k: !<tag:example.com,2024:x> 5"));
+    ASSERT(j.getRoot()->get("k")->type == asvJSONValue::CUSTOM_TAG);
+    ASSERT(j.fromYAML("%TAG !e! tag:example.com,2000:\nk: !e!x 1"));
+    ASSERT(j.getRoot()->get("k")->type == asvJSONValue::CUSTOM_TAG);
+    // Complex keys stringify to their JSON text (both explicit and inline).
+    ASSERT(j.fromYAML("? [a, b]\n: v"));
+    ASSERT(j.getRoot()->hasKey("[\"a\",\"b\"]"));
+    ASSERT(j.fromYAML("{[a]: 1}"));
+    ASSERT(j.getRoot()->hasKey("[\"a\"]"));
+    ASSERT(j.fromYAML("? key\n: value"));
+    ASSERT(j.getRoot()->hasKey("key"));
+  }
+  {
+    asvJSON j;
+    // Multi-document streams wrap in an ARRAY; empty documents are null;
+    // '---' with inline content opens the doc; '---|x' is ordinary content.
+    ASSERT(j.fromYAML("a: 1\n---\nb: 2"));
+    ASSERT(j.getRoot()->type == asvJSONValue::ARRAY && j.getRoot()->size() == 2);
+    ASSERT(j.fromYAML("a: 1\n---\n---\nb: 2"));
+    ASSERT(j.getRoot()->size() == 3);              // middle empty doc = null
+    ASSERT(j.fromYAML("--- a: 1\n--- b: 2"));
+    ASSERT(j.getRoot()->size() == 2);
+    ASSERT(j.fromYAML("---|x\n"));                 // not a marker: a string
+    ASSERT(j.getRoot()->type == asvJSONValue::STRING);
+    ASSERT(j.fromYAML("a: 1\n...\n"));             // end marker closes the doc
+  }
+  {
+    // Round-trip invariant for one advanced doc per feature family: encode
+    // in Block style and re-read to the same tree, byte-stable at round 2.
+    struct Doc { const char* y; };
+    for (Doc d : {Doc{"a: &x 1\nb: *x\nc: !!set\n  - p\n  - q\n"},
+                  Doc{"k: !mytag {a: 1}\n"},
+                  Doc{"m: !!omap\n  - a: 1\n  - b: 2\n"},
+                  Doc{"a: 1\n---\nb: 2\n"}}) {
+      asvJSON j;
+      ASSERT(j.fromYAML(d.y));
+      std::string e1 = j.toYAML(true);
+      asvJSON k;
+      ASSERT(k.fromYAML(e1));
+      ASSERT(*j.getRoot() == *k.getRoot());
+      ASSERT_EQ(k.toYAML(true), e1);
+    }
+  }
+}
+
 TEST(testYAMLNestedAnchors) {
   // An anchored value that itself contains *alias references used to be
   // stored UNRESOLVED by the pre-scan (yamlParseInlineValue left "*name"
@@ -46138,6 +46236,7 @@ RUN(testTOONReviewFixes);
 	RUN(testEncoderDepthGuards);
 	RUN(testYAMLNestedAnchors);
 	RUN(testYAMLCoreMatrix);
+	RUN(testYAMLAdvancedMatrix);
 	RUN(testADEAnchorExpansionGuard);
 	RUN(testYAMLSeqNormalizeLinear);
 RUN(testSpecialTypeEdgeRoundTrips);
