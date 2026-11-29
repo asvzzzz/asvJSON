@@ -37506,6 +37506,58 @@ TEST(testSchemaDepthGuard) {
 	}
 }
 
+TEST(testSchemaExtendedKeywordShapes) {
+  // Wave 106 axis 13 (probe sw128, 18k-case differential vs an independent
+  // draft-07 reference): the extended keywords matched the spec exactly;
+  // the pinned rules below are the ones a naive model gets wrong.
+  auto ok = [](const char* sch, const char* inst) -> bool {
+    asvJSON s, v;
+    if (!s.parse(std::string(sch)) || !s.getRoot()) return false;
+    if (!v.parse(std::string(inst)) || !v.getRoot()) return false;
+    SchemaValidator sv;
+    return sv.validate(v.getRoot(), s.getRoot());
+  };
+  // 1. additionalItems is IGNORED when items is not a tuple (draft-07 9.3).
+  ASSERT(ok("{\"items\":{\"type\":\"string\"},\"additionalProperties\":true}", "[\"a\",\"b\"]"));
+  ASSERT(ok("{\"items\":{\"type\":\"string\"},\"additionalItems\":false}", "[\"a\",\"b\"]"));
+  ASSERT(!ok("{\"items\":{\"type\":\"string\"},\"additionalItems\":false}", "[\"a\",1]"));
+  // 2. properties and patternProperties are INDEPENDENT keywords: every
+  //    matching one is validated, not just the first that matched.
+  ASSERT(!ok("{\"properties\":{\"a1\":{\"propertyNames\":{\"maxLength\":2}}},"
+             "\"patternProperties\":{\"^a\":{\"type\":[\"string\",\"integer\"]}}}",
+             "{\"a1\":{\"aa\":{}}}"));       // pattern side fails the type
+  ASSERT(ok("{\"properties\":{\"a1\":{\"maxLength\":5}},"
+            "\"patternProperties\":{\"^a\":{\"type\":\"string\"}}}", "{\"a1\":\"x\"}"));
+  ASSERT(!ok("{\"patternProperties\":{\"a|b\":{\"type\":\"string\"}}}", "{\"a1\":true}"));
+  // 3. propertyNames validates the member NAMES through the subschema.
+  ASSERT(!ok("{\"propertyNames\":{\"pattern\":\"a\"}}", "{\"1\":3.5}"));
+  ASSERT(ok("{\"propertyNames\":{\"pattern\":\"a\"}}", "{\"aa\":1}"));
+  ASSERT(!ok("{\"propertyNames\":{\"maxLength\":2}}", "{\"abc\":1}"));
+  // 4. contains needs at least one matching element (absent array = vacuous).
+  ASSERT(!ok("{\"contains\":{\"type\":\"integer\"}}", "[\"a\"]"));
+  ASSERT(ok("{\"contains\":{\"type\":\"integer\"}}", "[\"a\",1]"));
+  ASSERT(ok("{\"contains\":{\"type\":\"integer\"}}", "{}"));
+  // 5. dependencies: array form = co-required keys, schema form = subschema;
+  //    a string value in either slot is a NAMED schema error (not draft-07).
+  ASSERT(!ok("{\"dependencies\":{\"a\":[\"b\"]}}", "{\"a\":1}"));
+  ASSERT(ok("{\"dependencies\":{\"a\":[\"b\"]}}", "{\"a\":1,\"b\":2}"));
+  ASSERT(!ok("{\"dependencies\":{\"a\":{\"required\":[\"b\"]}}}", "{\"a\":1}"));
+  asvJSON badS;
+  asvJSON badI;
+  ASSERT(badI.parse(std::string("{\"a\":1}")) && badI.getRoot());
+  ASSERT(badS.parse(std::string("{\"dependencies\":{\"a\":\"b\"}}")) && badS.getRoot());
+  {
+    SchemaValidator sv;
+    ASSERT(!sv.validate(badI.getRoot(), badS.getRoot()));   // shape error, not pass
+  }
+  // 6. if/then/else: the condition decides which branch runs; an orphaned
+  //    then/else with no if asserts nothing.
+  ASSERT(ok("{\"if\":{\"type\":\"string\"},\"then\":{\"maxLength\":2},\"else\":{\"minimum\":5}}", "\"x\""));
+  ASSERT(!ok("{\"if\":{\"type\":\"string\"},\"then\":{\"maxLength\":2},\"else\":{\"minimum\":5}}", "\"toolong\""));
+  ASSERT(!ok("{\"if\":{\"type\":\"string\"},\"then\":{\"maxLength\":2},\"else\":{\"minimum\":5}}", "3"));
+  ASSERT(ok("{\"then\":{\"minimum\":5}}", "3"));
+}
+
 TEST(testSchemaStackBudgetAndLinearUniqueness) {
 	// Audit wave (schema.hpp, probe-proven): (a) MAX_VALIDATION_DEPTH sat ABOVE
 	// the depth where the recursion actually dies, so a deep programmatic
@@ -46593,6 +46645,7 @@ RUN(testSchemaJsonPointerRefs);
 	std::cout << "\n--- JSONPath (RFC 9535) Tests ---\n";
 	RUN(testSchemaDepthGuard);
 	RUN(testSchemaStackBudgetAndLinearUniqueness);
+	RUN(testSchemaExtendedKeywordShapes);
 	RUN(testDeepTreeEqualityAndDiff);
 	RUN(testJSONPathDeepDescent);
 	RUN(testJSONPath);
