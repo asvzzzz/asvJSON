@@ -38785,6 +38785,202 @@ TEST(testJSONPathSpecFixes) {
 // `$.obj <= $.obj`, `true <= true` and `null <= null` all came back false.
 // The header note claiming "an empty operand yields false for every operator
 // except ==" was equally wrong for `!=` (one-empty != is true).
+TEST(testADEEncoderMatrix) {
+  // Probe sw130 walked the ADE WRITER (the wave-91 matrix pinned the reader):
+  // every tree must reach a byte fixed point through
+  // toADE(strict) -> fromADE(strict) -> toADE(strict), with the documented
+  // degradations only. Strict mode quotes every key and never emits a block
+  // scalar, so both modes are walked.
+  auto roundTrip = [](const char* json, bool strict, const char* label) {
+    asvJSON src;
+    ASSERT_MSG(src.parse(std::string_view(json)), label);
+    std::string e1 = src.toADE(strict);
+    asvJSON j1;
+    std::string m = std::string(label) + ": decode of its own document failed: " + e1;
+    ASSERT_MSG(j1.fromADE(e1, strict), m.c_str());
+    std::string e2 = j1.toADE(strict);
+    std::string m2 = std::string(label) + ": not a byte fixed point [" + e1 + "] vs [" + e2 + "]";
+    ASSERT_MSG(e2 == e1, m2.c_str());
+    asvJSON j2;
+    ASSERT_MSG(j2.fromADE(e2, strict), label);
+    ASSERT_MSG(*j1.getRoot() == *j2.getRoot(), label);
+    std::string m4 = std::string(label) + ": tree drifted through the writer [" + e1 + "]";
+    ASSERT_MSG(*src.getRoot() == *j1.getRoot(), m4.c_str());
+  };
+  // keys: bare-safe, spaced, empty, dotted (must stay ONE key, not a path),
+  // numeric, marker-looking (--- / ...), a comment prefix, non-ASCII.
+  roundTrip(R"J({"a b":1,"":2,"\u043a\u043b\u044e\u0447":3,"a.b":4,"5":6,"#h":7,"//x":8,"---":9,"...":10})J", false, "keys-a");
+  roundTrip(R"J({"q\"x":11,"k\u0001x":12,"k\ny":13,"end":14})J", false, "keys-b");
+  // numish strings never re-type: the writer quotes every value that would read
+  // back as a number/bool/null or a document marker.
+  roundTrip(R"J({"n1":"5","n2":"true","n3":"null","n4":".inf","n5":"-1.5","n6":"007","n7":"1e5","n8":"---","n9":"...","n10":"//x","n11":"/*y","n12":"TRUE","n13":"Null"})J", false, "numish");
+  // block scalars: the |, |+ and > spellings, plus the quoted-string fallbacks
+  // (a CR anywhere, a leading-space content line, a whitespace-only line).
+  roundTrip(R"J({"m1":"a\nb","m2":"a\nb\n","m3":"a\nb\n\n","m4":"a\n b\n","m5":"a\n\nb","m6":"a\r\nb","m7":"a\n\tb"})J", false, "block-scalars");
+  // numbers: the ".0" convention, signed zero, extremes, denorm_min, the 17-digit
+  // double, int64 limits, and the raw_number split (int64-overflow literals ride
+  // bare, >17-digit decimals are quoted so the STRING type survives).
+  roundTrip(R"J({"a":1.0,"b":-0.0,"c":0.1,"d":5e-324,"e":1.7976931348623157e+308,"f":1e+21,"g":-1.0})J", false, "doubles");
+  roundTrip(R"J({"mx":9223372036854775807,"mn":-9223372036854775808})J", false, "ints");
+  roundTrip(R"J({"raw":12345678901234567890,"prec":0.428571428571428554})J", false, "raw-number");
+  // root shapes: ADE writes a scalar/array root as a bare value line.
+  roundTrip("5", false, "root-int");
+  roundTrip("\"hi\"", false, "root-string");
+  roundTrip("\"\"", false, "root-empty-string");
+  roundTrip("null", false, "root-null");
+  roundTrip(R"J([{"n":1},{"n":2}])J", false, "root-array");
+  // containers and whitespace fidelity
+  roundTrip(R"J({"a":[[1],[2,3],[]],"ws":"  padded  ","trail":"x\n\n\n"})J", false, "containers");
+  // Every special type has a native tag and comes back with its TYPE: the writer
+  // emits !datetime/!base64/!objectid/!regex/!timestamp/!ext and !name (or
+  // !<name>) for a custom tag.
+  {
+    asvJSON src;
+    ASSERT(src.parse(std::string_view("{}")));
+    auto* o = src.getRoot();
+    const uint8_t bin[] = {0xDE, 0xAD, 0xBE, 0xEF};
+    o->obj->emplace("dt", asvJSONValue::makeDateTime(296638320, 123, 300));
+    o->obj->emplace("ts", asvJSONValue::makeTimestamp(12345));
+    o->obj->emplace("oid", asvJSONValue::makeObjectId(std::string_view("0123456789abcdef", 12)));
+    o->obj->emplace("re1", asvJSONValue::makeRegex("a|b", "i"));
+    o->obj->emplace("re2", asvJSONValue::makeRegex("plain", ""));
+    o->obj->emplace("re3", asvJSONValue::makeRegex("trail|", "x|"));
+    o->obj->emplace("bin", asvJSONValue::makeBinary(bin, 4));
+    o->obj->emplace("bin0", asvJSONValue::makeBinary(nullptr, 0));
+    o->obj->emplace("ext", asvJSONValue::makeExtension(-7, bin, 4));
+    asvJSON ct; ASSERT(ct.parse(std::string_view(R"J({"$customTag":{"name":"my:tag","value":{"a":1}}})J")));
+    o->obj->emplace("tag", cloneValue(ct.getRoot()));
+    asvJSON ct2; ASSERT(ct2.parse(std::string_view(R"J({"$customTag":{"name":"regex","value":"x"}})J")));
+    o->obj->emplace("tagbi", cloneValue(ct2.getRoot()));
+    asvJSON ct3; ASSERT(ct3.parse(std::string_view(R"J({"$customTag":{"name":"a b","value":1}})J")));
+    o->obj->emplace("tagsp", cloneValue(ct3.getRoot()));
+    asvJSON ct4; ASSERT(ct4.parse(std::string_view(R"J({"$customTag":{"name":"bare","value":null}})J")));
+    o->obj->emplace("tagnull", cloneValue(ct4.getRoot()));
+    std::string e1 = src.toADE(false);
+    asvJSON j1;
+    ASSERT_MSG(j1.fromADE(e1, false), e1.c_str());
+    ASSERT(*src.getRoot() == *j1.getRoot());
+    ASSERT(j1.toADE(false) == e1);
+    struct { const char* k; asvJSONValue::Type t; } exp[] = {
+      {"dt", asvJSONValue::DATETIME}, {"ts", asvJSONValue::TIMESTAMP},
+      {"oid", asvJSONValue::OBJECTID}, {"re1", asvJSONValue::REGEX},
+      {"re2", asvJSONValue::REGEX}, {"re3", asvJSONValue::REGEX},
+      {"bin", asvJSONValue::BINARY}, {"bin0", asvJSONValue::BINARY},
+      {"ext", asvJSONValue::EXTENSION}, {"tag", asvJSONValue::CUSTOM_TAG},
+      {"tagbi", asvJSONValue::CUSTOM_TAG}, {"tagsp", asvJSONValue::CUSTOM_TAG},
+      {"tagnull", asvJSONValue::CUSTOM_TAG},
+    };
+    for (auto& e : exp) {
+      const asvJSONValue* v = j1.getRoot()->getConst(e.k);
+      std::string m = std::string("specials ") + e.k + " lost its type [" + e1 + "]";
+      ASSERT_MSG(v && v->type == e.t, m.c_str());
+    }
+    const asvJSONValue* dt = j1.getRoot()->getConst("dt");
+    ASSERT(dt->timestamp == 296638320 && dt->datetime_ms == 123 && dt->tz_offset_min == 300);
+    const asvJSONValue* ex = j1.getRoot()->getConst("ext");
+    ASSERT(ex->ext_type == -7);
+    // a custom tag whose name collides with a built-in must survive as the tag,
+    // not be re-dispatched (!regex "x" would read back as a REGEX)
+    const asvJSONValue* tb = j1.getRoot()->getConst("tagbi");
+    ASSERT(tb->str_data == "regex");
+    // a pattern/options pair holding '|' keeps both halves (the __REGEX__
+    // canonical marker, split on the RAW text)
+    const asvJSONValue* re = j1.getRoot()->getConst("re3");
+    size_t z = re->str_data.find('\0');
+    std::string pat = z == std::string::npos ? re->str_data : re->str_data.substr(0, z);
+    std::string opt = z == std::string::npos ? std::string() : re->str_data.substr(z + 1);
+    ASSERT_MSG(pat == "trail|" && opt == "x|", (pat + " / " + opt).c_str());
+  }
+  // An out-of-window DATETIME degrades to the quoted "null" STRING and the rest
+  // of the document survives (the writer must never emit a document its own
+  // reader rejects - the old `!datetime "null"` was a hard error).
+  {
+    asvJSON src;
+    ASSERT(src.parse(std::string_view("{}")));
+    src.getRoot()->obj->emplace("dtbad", asvJSONValue::makeDateTime(0x7FFFFFFFFFFFFFFFLL, 0, 0));
+    src.getRoot()->obj->emplace("sib", asvJSONValue::makeInt(1));
+    std::string e1 = src.toADE(false);
+    asvJSON j1;
+    ASSERT_MSG(j1.fromADE(e1, false), e1.c_str());
+    auto* v = j1.getRoot()->getConst("dtbad");
+    ASSERT(v && v->type == asvJSONValue::STRING && v->str_data == "null");
+    ASSERT(j1.getRoot()->getConst("sib") != nullptr);
+  }
+  // A CUSTOM_TAG name holding '>' has no ADE spelling (the verbatim !<name> scan
+  // stops at the first '>'): the writer refuses rather than emitting a document
+  // it cannot read back.
+  {
+    asvJSON src;
+    ASSERT(src.parse(std::string_view("{}")));
+    auto node = std::unique_ptr<asvJSONValue>(new asvJSONValue());
+    node->type = asvJSONValue::CUSTOM_TAG;
+    node->str_data = "a>b";
+    node->custom_value = asvJSONValue::makeString("x");
+    src.getRoot()->obj->emplace("badtag", std::move(node));
+    bool threw = false;
+    try { src.toADE(false); } catch (const asvJSONError&) { threw = true; }
+    ASSERT(threw);
+  }
+  // Comments are write-only in ADE (documented): the WRITER emits the metadata,
+  // the reader never collects it back. A text holding '*/' or newlines degrades
+  // to line comments, and the document must still parse with the data intact.
+  {
+    asvJSON src;
+    ASSERT(src.parse(std::string_view(R"J({"a":1,"b":{"c":2}})J")));
+    auto* r = src.getRoot();
+    (*r->obj)["a"]->comments = std::make_unique<Comments>();
+    (*r->obj)["a"]->comments->leading.push_back({"lead a", false});
+    (*r->obj)["a"]->comments->trailing.push_back({"trail a", false});
+    (*r->obj)["b"]->comments = std::make_unique<Comments>();
+    (*r->obj)["b"]->comments->closing.push_back({"close b", false});
+    r->comments = std::make_unique<Comments>();
+    r->comments->footing.push_back({"footer", false});
+    std::string e1 = src.toADE(false);
+    asvJSON j1;
+    ASSERT_MSG(j1.fromADE(e1, false), e1.c_str());
+    ASSERT(j1.getRoot()->getConst("a") && j1.getRoot()->getConst("a")->getInt() == 1);
+    // the second round (metadata gone) is the stable fixed point
+    std::string e2 = j1.toADE(false);
+    asvJSON j2;
+    ASSERT(j2.fromADE(e2, false));
+    ASSERT(j2.toADE(false) == e2);
+    ASSERT(*j1.getRoot() == *j2.getRoot());
+  }
+  // Nesting guard: 48 container levels write and re-parse, the 49th throws in
+  // the WRITER rather than emitting a tree no parser can represent.
+  for (int shape = 0; shape < 2; ++shape) {
+    for (int n = 48; n <= 49; ++n) {
+      std::unique_ptr<asvJSONValue> cur;
+      for (int i = 0; i < n; ++i) {
+        std::unique_ptr<asvJSONValue> node = shape ? asvJSONValue::makeArray() : asvJSONValue::makeObject();
+        if (cur) {
+          if (shape) node->arr->push_back(std::move(cur));
+          else node->obj->emplace("k", std::move(cur));
+        } else {
+          if (shape) node->arr->push_back(asvJSONValue::makeInt(7));
+          else node->obj->emplace("leaf", asvJSONValue::makeInt(7));
+        }
+        cur = std::move(node);
+      }
+      asvJSON doc;
+      doc.setRoot(std::move(cur));
+      std::string enc;
+      bool threw = false;
+      try { enc = doc.toADE(false); } catch (const asvJSONError&) { threw = true; }
+      if (n == 48) {
+        std::string m0 = std::string("ADE writer rejected a legal 48-level ") + (shape ? "array" : "object") + " chain";
+        ASSERT_MSG(!threw, m0.c_str());
+        asvJSON j1;
+        std::string m = std::string("ADE 48-level chain rejected by its own reader: ") + enc;
+        ASSERT_MSG(j1.fromADE(enc, false), m.c_str());
+        ASSERT(j1.toADE(false) == enc);
+      } else {
+        ASSERT_MSG(threw, "ADE writer emitted an over-depth tree");
+      }
+    }
+  }
+}
+
 TEST(testSetTransportMatrix) {
   // The yaml_set flag is part of value identity (operator== compares it, wave 61),
   // so every format that CAN spell an object must carry a YAML set as the
@@ -46989,6 +47185,7 @@ RUN(testSchemaJsonPointerRefs);
 	RUN(testJSONPathSpecMatrix);
 	RUN(testJSONPathFilterDifferential);
 	RUN(testSetTransportMatrix);
+	RUN(testADEEncoderMatrix);
 	RUN(testJSONPathSyntaxErrorRollback);
 
 	std::cout << "\n--- JSON SAX Parser Tests ---\n";
