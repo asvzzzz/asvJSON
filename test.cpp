@@ -39078,6 +39078,148 @@ TEST(testXmlSvgStringIdentity) {
   }
 }
 
+TEST(testFloat32TransportMatrix) {
+  // is_float32 (probe sw137/sw138). The flag is NOT part of value identity
+  // (operator== ignores it, wave 61), so the contract to pin is about the
+  // VALUE: a node whose value fits binary32 must survive every format
+  // bit-exactly, and the three formats with a native 4-byte form (MessagePack
+  // 0xCA, CBOR 0xFA, UBJSON 'd') also keep the flag. Every other format ignores
+  // the flag and writes the double's shortest text, which re-reads as the same
+  // double. A MISLABELED flag is the encoder's promise, not a check: the binary
+  // trio writes static_cast<float>(dbl) and the value changes - documented in
+  // all three headers.
+  const double F32S[] = { (double)(float)0.1, 0.5, -0.0, (double)(float)3.4028235e38f,
+                          (double)(float)1.17549435e-38f, 16777216.0, (double)(float)(1.0f/3.0f) };
+  typedef std::function<std::vector<uint8_t>(const asvJSON&)> BinFn;
+  typedef std::function<bool(asvJSON&, const std::vector<uint8_t>&)> BinDec;
+  struct BF { const char* name; BinFn enc; BinDec dec; bool keepsFlag; };
+  BF bins[] = {
+    { "msgpack", [](const asvJSON& j) { return j.toMessagePack(); },
+      [](asvJSON& x, const std::vector<uint8_t>& v) { return x.fromMessagePack(v.data(), v.size()); }, true },
+    { "cbor",    [](const asvJSON& j) { return j.toCBOR(); },
+      [](asvJSON& x, const std::vector<uint8_t>& v) { return x.fromCBOR(v.data(), v.size()); }, true },
+    { "ubjson",  [](const asvJSON& j) { return j.toUBJSON(); },
+      [](asvJSON& x, const std::vector<uint8_t>& v) { return x.fromUBJSON(v.data(), v.size()); }, true },
+    { "bson",    [](const asvJSON& j) { return j.toBSON(); },
+      [](asvJSON& x, const std::vector<uint8_t>& v) { return x.fromBSON(v.data(), v.size()); }, false },
+    { "protobuf",[](const asvJSON& j) { return j.toProtobuf(); },
+      [](asvJSON& x, const std::vector<uint8_t>& v) { return x.fromProtobuf(v.data(), v.size()); }, false },
+  };
+  auto bitsEq = [](double a, double b) {
+    uint64_t x, y; std::memcpy(&x, &a, 8); std::memcpy(&y, &b, 8); return x == y;
+  };
+  auto build = [&](double d, bool f32) {
+    asvJSON j;
+    auto o = asvJSONValue::makeObject();
+    auto v = asvJSONValue::makeDouble(d); v->is_float32 = f32;
+    o->obj->emplace("a", std::move(v));
+    j.setRoot(std::move(o));
+    return j;
+  };
+  for (auto& b : bins) {
+    for (double d : F32S) {
+      asvJSON src = build(d, true);
+      std::vector<uint8_t> e1 = b.enc(src);
+      asvJSON j1;
+      std::string m = std::string(b.name) + ": rejected its own float32 output";
+      ASSERT_MSG(b.dec(j1, e1), m.c_str());
+      const asvJSONValue* v = j1.getRoot() ? j1.getRoot()->get("a") : nullptr;
+      std::string m2 = std::string(b.name) + ": the float32 value " + std::to_string(d) + " did not survive bit-exactly";
+      ASSERT_MSG(v && v->type == asvJSONValue::DOUBLE && bitsEq(v->dbl, d), m2.c_str());
+      std::string m3 = std::string(b.name) + ": float32 flag retention is " + std::string(b.name) + "s documented contract";
+      ASSERT_MSG(v->is_float32 == b.keepsFlag, m3.c_str());
+      std::vector<uint8_t> e2 = b.enc(j1);
+      std::string m4 = std::string(b.name) + ": float32 output is not a byte fixed point";
+      ASSERT_MSG(e1 == e2, m4.c_str());
+    }
+  }
+  // A mislabeled flag: the binary trio NARROWS (raw binary32 bits), the text
+  // formats keep the double. Both are the documented contract, pinned so a
+  // future "fix" (validating the flag, or writing float32 values as doubles)
+  // has to be a deliberate decision.
+  {
+    asvJSON src = build(0.1, true);          // 0.1 is NOT representable in binary32
+    const double narrowed = (double)(float)0.1;
+    asvJSON m;
+    auto mp = src.toMessagePack();
+    ASSERT(m.fromMessagePack(mp.data(), mp.size()));
+    ASSERT(bitsEq(m.getRoot()->get("a")->dbl, narrowed));
+    asvJSON c;
+    auto cb = src.toCBOR();
+    ASSERT(c.fromCBOR(cb.data(), cb.size()));
+    ASSERT(bitsEq(c.getRoot()->get("a")->dbl, narrowed));
+    asvJSON u;
+    auto ub = src.toUBJSON();
+    ASSERT(u.fromUBJSON(ub.data(), ub.size()));
+    ASSERT(bitsEq(u.getRoot()->get("a")->dbl, narrowed));
+    // the CBOR marker itself: 0xFA for a flagged node, 0xFB for a plain double
+    ASSERT_EQ((int)cb[3], 0xFA);
+    asvJSON c2 = build(0.1, false);
+    auto cb2 = c2.toCBOR();
+    ASSERT_EQ((int)cb2[3], 0xFB);
+    // the text side keeps the double and drops the flag
+    asvJSON j;
+    ASSERT(j.parse(std::string_view(src.serialize())));
+    ASSERT(bitsEq(j.getRoot()->get("a")->dbl, 0.1));
+    ASSERT(!j.getRoot()->get("a")->is_float32);
+  }
+  // The text family: the flag is invisible, the value survives, and the
+  // document is a byte fixed point (the shortest repr of a binary32 value is
+  // exactly 9 or 17 digits, so no raw_number degradation is involved).
+  {
+    typedef std::function<std::string(const asvJSON&)> EncFn;
+    typedef std::function<bool(asvJSON&, std::string_view)> DecFn;
+    struct TF { const char* n; EncFn e; DecFn d; };
+    TF txt[] = {
+      { "json",  [](const asvJSON& j) { return j.serialize(); },  [](asvJSON& x, std::string_view s) { return x.parse(s); } },
+      { "yaml",  [](const asvJSON& j) { return j.toYAML(true); },  [](asvJSON& x, std::string_view s) { return x.fromYAML(s); } },
+      { "toml",  [](const asvJSON& j) { return j.toTOML(); },      [](asvJSON& x, std::string_view s) { return x.fromTOML(s); } },
+      { "csv",   [](const asvJSON& j) { return j.toCSV(); },       [](asvJSON& x, std::string_view s) { return x.fromCSV(s); } },
+      { "ini",   [](const asvJSON& j) { return j.toINI(); },       [](asvJSON& x, std::string_view s) { return x.fromINI(s); } },
+      { "ade",   [](const asvJSON& j) { return j.toADE(); },       [](asvJSON& x, std::string_view s) { return x.fromADE(s); } },
+      { "plist", [](const asvJSON& j) { return j.toPlist(); },     [](asvJSON& x, std::string_view s) { return x.fromPlist(s); } },
+    };
+    for (auto& f : txt) {
+      for (double d : F32S) {
+        asvJSON src = build(d, true);
+        std::string e1 = f.e(src);
+        asvJSON j1;
+        std::string m = std::string(f.n) + ": rejected its own float32 text [" + e1 + "]";
+        ASSERT_MSG(f.d(j1, e1), m.c_str());
+        const asvJSONValue* got = j1.getRoot() ? j1.getRoot()->get("a") : nullptr;
+        if (!got) { const asvJSONValue* r0 = j1.getRoot() ? j1.getRoot()->get(0) : nullptr; got = r0 ? r0->get("a") : nullptr; }
+        std::string m2 = std::string(f.n) + ": float32 value drifted [" + e1 + "]";
+        ASSERT_MSG(got && got->type == asvJSONValue::DOUBLE && bitsEq(got->dbl, d), m2.c_str());
+        std::string e2 = f.e(j1);
+        std::string m3 = std::string(f.n) + ": float32 text is not a byte fixed point [" + e1 + "] vs [" + e2 + "]";
+        ASSERT_MSG(e1 == e2, m3.c_str());
+      }
+    }
+  }
+  // CBOR float forms: a flagged node round-trips through 0xFA byte-identically,
+  // a plain double through 0xFB, and a half float (which the encoder never
+  // writes) decodes to DOUBLE and re-emits as 0xFB with the same value.
+  {
+    const unsigned char w32[] = { 0xA1, 0x61, 0x61, 0xFA, 0x3F, 0x20, 0x00, 0x00 };
+    const unsigned char w64[] = { 0xA1, 0x61, 0x61, 0xFB, 0x3F, 0xF8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+    const unsigned char whf[] = { 0xA1, 0x61, 0x61, 0xF9, 0x7C, 0x00 };   // +Infinity in binary16
+    asvJSON a, b, h;
+    ASSERT(a.fromCBOR(w32, sizeof w32));
+    ASSERT(b.fromCBOR(w64, sizeof w64));
+    ASSERT(h.fromCBOR(whf, sizeof whf));
+    ASSERT(a.getRoot()->get("a")->is_float32);
+    ASSERT(!b.getRoot()->get("a")->is_float32);
+    ASSERT(!h.getRoot()->get("a")->is_float32);
+    ASSERT(std::isinf(h.getRoot()->get("a")->dbl) && h.getRoot()->get("a")->dbl > 0);
+    auto ra = a.toCBOR(), rb = b.toCBOR();
+    ASSERT(ra.size() == sizeof w32 && std::memcmp(ra.data(), w32, ra.size()) == 0);
+    ASSERT(rb.size() == sizeof w64 && std::memcmp(rb.data(), w64, rb.size()) == 0);
+    auto rh = h.toCBOR();
+    const unsigned char winf[] = { 0xA1, 0x61, 0x61, 0xFB, 0x7F, 0xF0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+    ASSERT(rh.size() == sizeof winf && std::memcmp(rh.data(), winf, rh.size()) == 0);  // 0xF9 -> 0xFB
+  }
+}
+
 TEST(testADEEncoderMatrix) {
   // Probe sw130 walked the ADE WRITER (the wave-91 matrix pinned the reader):
   // every tree must reach a byte fixed point through
@@ -47480,6 +47622,7 @@ RUN(testSchemaJsonPointerRefs);
 	RUN(testSetTransportMatrix);
 	RUN(testADEEncoderMatrix);
 	RUN(testXmlSvgStringIdentity);
+	RUN(testFloat32TransportMatrix);
 	RUN(testOverPreciseLiteralIdentity);
 	RUN(testJSONPathSyntaxErrorRollback);
 

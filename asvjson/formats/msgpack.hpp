@@ -72,6 +72,14 @@ inline void msgpackWriteText(std::vector<uint8_t>& out, const std::string& s) {
 // The encoder writes float32/float64 by copying their raw bit patterns into
 // the output, and the decoder reads them back the same way, so both types
 // must be the IEEE 754 binary32/binary64 layouts the spec assumes.
+// is_float32 is a PROMISE about the payload, not a check: 0xCA carries
+// static_cast<float>(dbl), so a DOUBLE the binary32 layout cannot represent is
+// NARROWED on the way out (0.1 -> 0.10000000149011612) and the round trip
+// changes the value. Set the flag only for values that came from a float.
+// The text formats ignore the flag (they always write the double's shortest
+// text), and the flag is not part of value identity (operator== ignores it,
+// wave 61), so a binary -> text -> binary hop drops the flag but keeps the
+// value. Probe sw137/sw138.
 static_assert(sizeof(float) == 4 && sizeof(double) == 8,
               "MessagePack needs IEEE 754 binary32/binary64 float and double");
 

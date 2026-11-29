@@ -48,6 +48,13 @@
 // native capability (RFC 8949 sec 3.4.3). Half floats decode to DOUBLE, so a
 // decode -> encode cycle widens 0xF9 to 0xFB (value-preserving).
 //
+// is_float32 is a PROMISE about the payload, not a check: 0xFA carries
+// static_cast<float>(dbl), so a DOUBLE the binary32 layout cannot represent is
+// NARROWED on the way out (0.1 -> 0.10000000149011612) and the round trip
+// changes the value. The text formats ignore the flag, and it is not part of
+// value identity (operator== ignores it, wave 61), so a binary -> text ->
+// binary hop drops the flag but keeps the value. Probe sw137/sw138.
+//
 // Container sizes (ARRAY/OBJECT) are enforced on encode against MAX_ARRAY_SIZE
 // / MAX_OBJECT_SIZE; an oversized programmatic tree is rejected at its own
 // emit site during traversal - partial output from earlier siblings may remain.

@@ -101,7 +101,13 @@ namespace asvJSONInternal {
 
 // The encoder writes float32/float64 (and reads them back) by copying raw bit
 // patterns into the output and back, so both types must be the IEEE 754
-// binary32/binary64 layouts the ubjson.org spec assumes.
+// binary32/binary64 layouts the ubjson.org spec assumes. 'd' carries
+// static_cast<float>(v->dbl): is_float32 is a PROMISE about the payload, not a
+// check, so a DOUBLE the binary32 layout cannot represent is NARROWED on the
+// way out (0.1 -> 0.10000000149011612) and the round trip changes the value.
+// The text formats ignore the flag, and it is not part of value identity
+// (operator== ignores it, wave 61), so a binary -> text -> binary hop drops the
+// flag but keeps the value. Probe sw137/sw138.
 static_assert(sizeof(float) == 4 && sizeof(double) == 8,
               "UBJSON needs IEEE 754 binary32/binary64 float and double");
 
