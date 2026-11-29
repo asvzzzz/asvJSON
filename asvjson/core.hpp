@@ -1613,8 +1613,16 @@ private:
 					if (optsIt != obj->obj->end() && optsIt->second->type == asvJSONValue::STRING) {
 						opts = optsIt->second->str_data;
 					}
-					if (opts.find('\0') == std::string::npos)
-						return asvJSONValue::makeRegex(pattern.c_str(), opts.empty() ? nullptr : opts.c_str());
+					// An EMPTY pattern is not a REGEX either: makeRegex refuses it
+					// (the factory contract), and returning that nullptr used to fail
+					// the WHOLE document with the generic "Failed to parse object
+					// value" (probe sw141) - a valid JSON document became unparsable.
+					// The strict-recognition rule says an unrecognizable envelope
+					// stays a plain OBJECT, text byte-exact, so skip the recognition.
+					if (opts.find('\0') == std::string::npos && !pattern.empty()) {
+						auto re = asvJSONValue::makeRegex(pattern.c_str(), opts.empty() ? nullptr : opts.c_str());
+						if (re) return re;
+					}
 				}
 			}
 			{

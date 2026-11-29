@@ -39320,6 +39320,81 @@ TEST(testCppCommentTransportNoGrowth) {
   }
 }
 
+TEST(testEmptyPatternRegexEnvelope) {
+  // The strict-envelope rule (wave 79): an envelope the library cannot turn into
+  // its special value stays PLAIN DATA, byte-exact - it must never fabricate a
+  // value and never fail the document. An empty REGEX pattern is exactly that
+  // case: makeRegex() refuses it (the factory contract), and the object parser
+  // used to RETURN that nullptr, so the whole document was rejected with the
+  // generic "Failed to parse object value" - valid JSON that would not parse
+  // (probe sw141).
+  const char* DOCS[] = {
+    R"({"a":{"$regex":""}})",
+    R"({"a":{"$regex":"","$options":"i"}})",
+    R"([{"$regex":""}])",
+    R"({"$regex":""})",
+  };
+  for (const char* d : DOCS) {
+    asvJSON j;
+    std::string m = std::string(d) + ": rejected a document whose $regex envelope has an empty pattern";
+    ASSERT_MSG(j.parse(std::string_view(d)), m.c_str());
+    ASSERT(j.getLastError().empty());   // the parser contract on success
+    // the envelope stayed a plain OBJECT (or an array holding one), never a REGEX
+    std::string s;
+    j.getRoot()->serialize(s, true);
+    asvJSON j2;
+    ASSERT_MSG(j2.parse(std::string_view(s)), d);
+    std::string s2;
+    j2.getRoot()->serialize(s2, true);
+    ASSERT_EQ(s2, s);   // byte-exact through serialize/re-parse
+    // no REGEX node was invented, and no null node landed in the tree
+    int nulls = 0, regexes = 0;
+    std::function<void(const asvJSONValue*)> walk = [&](const asvJSONValue* v) {
+      if (!v) { ++nulls; return; }
+      if (v->type == asvJSONValue::REGEX) ++regexes;
+      if (v->type == asvJSONValue::OBJECT && v->obj)
+        for (auto& [k, val] : *v->obj) walk(val.get());
+      else if (v->type == asvJSONValue::ARRAY && v->arr)
+        for (auto& e : *v->arr) walk(e.get());
+    };
+    walk(j.getRoot());
+    std::string m2 = std::string(d) + ": the tree is not complete / fabricated a REGEX";
+    ASSERT_MSG(nulls == 0 && regexes == 0, m2.c_str());
+  }
+  // A non-empty pattern is still recognized as REGEX (the fix did not disable
+  // the envelope), and the factory contract for an empty pattern stays as is.
+  {
+    asvJSON j;
+    ASSERT(j.parse(std::string_view(R"({"a":{"$regex":"x","$options":"i"}})")));
+    const asvJSONValue* v = j.getRoot()->get("a");
+    ASSERT(v && v->type == asvJSONValue::REGEX);
+    ASSERT(!asvJSONValue::makeRegex("", nullptr));   // documented factory reject
+    // and the REGEX text survives a re-parse of its own serialization
+    std::string s;
+    j.getRoot()->serialize(s, true);
+    asvJSON j2;
+    ASSERT(j2.parse(std::string_view(s)));
+    ASSERT(*j2.getRoot() == *j.getRoot());
+  }
+  // The tag-based formats that request the type EXPLICITLY answer differently,
+  // and both answers are the documented ones: ADE reports a named error (a tag
+  // is a type request, an impossible request is an error), YAML keeps the
+  // envelope text.
+  {
+    asvJSON a;
+    ASSERT(!a.fromADE(std::string_view("a: !regex \"\"\n")));
+    ASSERT(a.getLastError().find("invalid regex") != std::string::npos);
+    ASSERT(a.getRoot() == nullptr);   // the contract on a failed parse
+    asvJSON y;
+    ASSERT(y.fromYAML(std::string_view("a: !regex \"\"\n")));
+    const asvJSONValue* v = y.getRoot()->get("a");
+    ASSERT(v && v->type == asvJSONValue::OBJECT);
+    std::string s;
+    y.getRoot()->serialize(s, true);
+    ASSERT_EQ(s, std::string("{\"a\":{\"$regex\":\"\"}}"));
+  }
+}
+
 TEST(testADEEncoderMatrix) {
   // Probe sw130 walked the ADE WRITER (the wave-91 matrix pinned the reader):
   // every tree must reach a byte fixed point through
@@ -47724,6 +47799,7 @@ RUN(testSchemaJsonPointerRefs);
 	RUN(testXmlSvgStringIdentity);
 	RUN(testFloat32TransportMatrix);
 	RUN(testCppCommentTransportNoGrowth);
+	RUN(testEmptyPatternRegexEnvelope);
 	RUN(testOverPreciseLiteralIdentity);
 	RUN(testJSONPathSyntaxErrorRollback);
 
