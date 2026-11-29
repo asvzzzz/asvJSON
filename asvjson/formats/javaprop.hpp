@@ -160,7 +160,19 @@ inline std::unique_ptr<asvJSONValue> javapropParseVal(const std::string& s) {
     {
       double d2 = 0;
       auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), d2);
-      if (ec == std::errc() && ptr == s.data() + s.size()) return asvJSONValue::makeDouble(d2);
+      if (ec == std::errc() && ptr == s.data() + s.size()) {
+        // Over-precise decimal (> DBL_DECIMAL_DIG significant digits): keep the
+        // exact literal as a raw_number STRING (core parse's rule, wave 63).
+        // Typed, the writer emits a DIFFERENT literal on the next round and the
+        // user's digits are gone (enc(dec(enc(t))) != enc(t)).
+        if (asvJSONValue::countSigDigits(s.c_str(), s.size()) >
+            static_cast<size_t>(asvJSONValue::MAX_DOUBLE_SIG_DIGITS)) {
+          auto v = asvJSONValue::makeStringView(std::string_view(s));
+          if (v) v->raw_number = true;
+          return v;
+        }
+        return asvJSONValue::makeDouble(d2);
+      }
     }
 #endif
     {
@@ -169,6 +181,12 @@ inline std::unique_ptr<asvJSONValue> javapropParseVal(const std::string& s) {
       double d = asvStrtod(s.c_str(), &end2);
       if (end2 && *end2 == 0 && end2 == s.c_str() + s.size()) {
         if (errno == ERANGE) {
+          auto v = asvJSONValue::makeStringView(std::string_view(s));
+          if (v) v->raw_number = true;
+          return v;
+        }
+        if (asvJSONValue::countSigDigits(s.c_str(), s.size()) >
+            static_cast<size_t>(asvJSONValue::MAX_DOUBLE_SIG_DIGITS)) {
           auto v = asvJSONValue::makeStringView(std::string_view(s));
           if (v) v->raw_number = true;
           return v;

@@ -435,6 +435,12 @@ inline void iniFormatVal(const asvJSONValue* v, std::string& out) {
       else {
         auto bare = iniParseVal(std::string(sv), false);
         if (bare && bare->type != T::STRING) needsQuotes = true;
+        // NOTE (documented drift, wave 107 axis 17): a bare text that re-reads
+        // as a STRING but gains the raw_number flag (an int64-overflow literal,
+        // e.g. an all-digit OBJECTID hex) is deliberately left unquoted - the
+        // degraded special types (OBJECTID's 24-hex, the base64 payloads) are
+        // pinned in that bare form, and the TEXT survives either way; only the
+        // flag differs, the same drift class merge() documents for $set.
       }
     }
     if (needsQuotes) {
@@ -635,6 +641,18 @@ inline std::unique_ptr<asvJSONValue> iniParseVal(const std::string& s, bool quot
         // Out-of-range double (e.g. "1e999"): preserve the literal as text
         // instead of silently degrading it to +inf/-inf/0 on the round-trip.
         return iniNonNull(asvJSONValue::makeStringView(std::string_view(s)));
+      }
+      // More significant digits than a double holds exactly (core's rule,
+      // wave 63, and ADE's copy): keep the EXACT literal as a raw_number
+      // STRING. Typed as a double, "k = 0.428571428571428554" came back as
+      // 0.42857142857142855 - the writer then emitted a different literal than
+      // the document contained, so enc(dec(enc(t))) != enc(t) and the user's
+      // precision was silently gone.
+      if (asvJSONValue::countSigDigits(s.c_str(), s.size()) >
+          static_cast<size_t>(asvJSONValue::MAX_DOUBLE_SIG_DIGITS)) {
+        auto v = iniNonNull(asvJSONValue::makeStringView(std::string_view(s)));
+        v->raw_number = true;
+        return v;
       }
       return iniNonNull(asvJSONValue::makeDouble(d));
     }

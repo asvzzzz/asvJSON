@@ -38785,6 +38785,117 @@ TEST(testJSONPathSpecFixes) {
 // `$.obj <= $.obj`, `true <= true` and `null <= null` all came back false.
 // The header note claiming "an empty operand yields false for every operator
 // except ==" was equally wrong for `!=` (one-empty != is true).
+TEST(testOverPreciseLiteralIdentity) {
+  // Wave 63 established the rule in core parse() and ADE: a decimal literal with
+  // MORE significant digits than a double holds exactly (> DBL_DECIMAL_DIG = 17)
+  // and any int64-overflow integer stay STRING with raw_number = true, so the
+  // text survives. The five formats with their OWN number typing (INI, dotenv,
+  // Java Properties, CSV, TRON) typed such a decimal into a double, so a round
+  // trip silently REWROTE the literal (0.428571428571428554 ->
+  // 0.42857142857142855) and enc(dec(enc(t))) != enc(t). Probes sw133/sw134.
+  const char* OVER = "0.428571428571428554";      // 18 significant digits
+  const char* BIGI = "123456789012345678901";     // int64 overflow
+  const char* EXACT17 = "0.42857142857142855";    // exactly 17: representable
+
+  typedef std::function<bool(asvJSON&, std::string_view)> DecFn;
+  struct D { const char* name; std::string doc; DecFn dec; };
+  D rows[] = {
+    {"ini",      std::string("k = ") + OVER,          [](asvJSON& j, std::string_view s) { return j.fromINI(s); }},
+    {"ini",      std::string("k = ") + BIGI,          [](asvJSON& j, std::string_view s) { return j.fromINI(s); }},
+    {"dotenv",   std::string("k=") + OVER,            [](asvJSON& j, std::string_view s) { return j.fromDotenv(s); }},
+    {"dotenv",   std::string("k=") + BIGI,            [](asvJSON& j, std::string_view s) { return j.fromDotenv(s); }},
+    {"javaprop", std::string("k=") + OVER,            [](asvJSON& j, std::string_view s) { return j.fromJavaProp(s); }},
+    {"javaprop", std::string("k=") + BIGI,            [](asvJSON& j, std::string_view s) { return j.fromJavaProp(s); }},
+    {"csv",      std::string("k\n") + OVER,           [](asvJSON& j, std::string_view s) { return j.fromCSV(s); }},
+    {"csv",      std::string("k\n") + BIGI,           [](asvJSON& j, std::string_view s) { return j.fromCSV(s); }},
+    {"tron",     std::string("{\"k\":") + OVER + "}", [](asvJSON& j, std::string_view s) { return j.fromTRON(s); }},
+    {"tron",     std::string("{\"k\":") + BIGI + "}", [](asvJSON& j, std::string_view s) { return j.fromTRON(s); }},
+  };
+  // The value node behind "k" (CSV wraps the row object in an array).
+  auto findK = [](asvJSON& j) -> const asvJSONValue* {
+    const asvJSONValue* r = j.getRoot();
+    if (!r) return nullptr;
+    if (r->type == asvJSONValue::ARRAY && r->size()) r = r->get(0);
+    return r ? r->get("k") : nullptr;
+  };
+  for (auto& r : rows) {
+    asvJSON j;
+    std::string m = std::string(r.name) + ": rejected a legal over-precise literal [" + r.doc + "]";
+    ASSERT_MSG(r.dec(j, std::string_view(r.doc)), m.c_str());
+    const asvJSONValue* v = findK(j);
+    std::string m2 = std::string(r.name) + ": over-precise literal was re-typed [" + r.doc + "]";
+    ASSERT_MSG(v && v->type == asvJSONValue::STRING && v->raw_number, m2.c_str());
+    std::string m3 = std::string(r.name) + ": literal text was not kept byte-exact: got [" +
+                     (v ? v->str_data : std::string()) + "]";
+    ASSERT_MSG(v->str_data == OVER || v->str_data == BIGI, m3.c_str());
+  }
+  // Exactly 17 significant digits MUST stay a double - the other half of the
+  // wave-63 lesson: an over-eager guard degraded representable values to STRING.
+  D keep[] = {
+    {"ini",      std::string("k = ") + EXACT17,          [](asvJSON& j, std::string_view s) { return j.fromINI(s); }},
+    {"dotenv",   std::string("k=") + EXACT17,            [](asvJSON& j, std::string_view s) { return j.fromDotenv(s); }},
+    {"javaprop", std::string("k=") + EXACT17,            [](asvJSON& j, std::string_view s) { return j.fromJavaProp(s); }},
+    {"csv",      std::string("k\n") + EXACT17,           [](asvJSON& j, std::string_view s) { return j.fromCSV(s); }},
+    {"tron",     std::string("{\"k\":") + EXACT17 + "}", [](asvJSON& j, std::string_view s) { return j.fromTRON(s); }},
+  };
+  for (auto& r : keep) {
+    asvJSON j;
+    ASSERT_MSG(r.dec(j, std::string_view(r.doc)), r.name);
+    const asvJSONValue* v = findK(j);
+    std::string m = std::string(r.name) + ": a representable 17-digit double degraded to STRING";
+    ASSERT_MSG(v && v->type == asvJSONValue::DOUBLE, m.c_str());
+  }
+  // Writer side: the raw literals must be a byte fixed point (the encoder writes
+  // them bare, the decoder flags them again).
+  {
+    asvJSON src;
+    ASSERT(src.parse(std::string_view("{\"big\":18446744073709551615,\"prec\":0.428571428571428554}")));
+    typedef std::function<std::string(const asvJSON&)> EncFn;
+    struct P { const char* nm; EncFn enc; DecFn dec; };
+    P pairs[] = {
+      {"ini",      [](const asvJSON& j) { return j.toINI(); },      [](asvJSON& j, std::string_view s) { return j.fromINI(s); }},
+      {"dotenv",   [](const asvJSON& j) { return j.toDotenv(); },   [](asvJSON& j, std::string_view s) { return j.fromDotenv(s); }},
+      {"javaprop", [](const asvJSON& j) { return j.toJavaProp(); }, [](asvJSON& j, std::string_view s) { return j.fromJavaProp(s); }},
+      {"csv",      [](const asvJSON& j) { return j.toCSV(); },      [](asvJSON& j, std::string_view s) { return j.fromCSV(s); }},
+      {"tron",     [](const asvJSON& j) { return j.toTRON(); },     [](asvJSON& j, std::string_view s) { return j.fromTRON(s); }},
+    };
+    for (auto& p : pairs) {
+      std::string e1 = p.enc(src);
+      asvJSON j1;
+      std::string m = std::string(p.nm) + ": rejected its own raw literals [" + e1 + "]";
+      ASSERT_MSG(p.dec(j1, std::string_view(e1)), m.c_str());
+      std::string e2 = p.enc(j1);
+      std::string m2 = std::string(p.nm) + ": raw literals are not a byte fixed point [" + e1 + "] vs [" + e2 + "]";
+      ASSERT_MSG(e2 == e1, m2.c_str());
+      asvJSON j2;
+      ASSERT_MSG(p.dec(j2, std::string_view(e2)), p.nm);
+      const asvJSONValue* p1 = j1.getRoot()->get("prec");
+      if (!p1) { const asvJSONValue* r0 = j1.getRoot()->get(0); p1 = r0 ? r0->get("prec") : nullptr; }
+      const asvJSONValue* p2 = j2.getRoot()->get("prec");
+      if (!p2) { const asvJSONValue* r0 = j2.getRoot()->get(0); p2 = r0 ? r0->get("prec") : nullptr; }
+      std::string m3 = std::string(p.nm) + ": the raw literal lost its flag or its text";
+      ASSERT_MSG(p1 && p2 && p1->raw_number && p2->raw_number &&
+                 p1->str_data == "0.428571428571428554" && p1->str_data == p2->str_data, m3.c_str());
+    }
+  }
+  // Documented drift, pinned so nobody "fixes" it by accident: a BARE plain
+  // string that looks like an out-of-range literal reads back as a raw_number
+  // STRING in these formats (the text is exact, only the flag is gained). The
+  // bare spelling is deliberate - the degraded special types (OBJECTID's 24-hex,
+  // the base64 payloads) rely on it.
+  {
+    asvJSON j;
+    ASSERT(j.fromINI(std::string_view("k = 18446744073709551615")));
+    const asvJSONValue* v = j.getRoot()->get("k");
+    ASSERT(v && v->type == asvJSONValue::STRING && v->raw_number &&
+           v->str_data == "18446744073709551615");
+    asvJSON d;
+    ASSERT(d.fromDotenv(std::string_view("k=18446744073709551615")));
+    const asvJSONValue* w = d.getRoot()->get("k");
+    ASSERT(w && w->type == asvJSONValue::STRING && w->raw_number);
+  }
+}
+
 TEST(testADEEncoderMatrix) {
   // Probe sw130 walked the ADE WRITER (the wave-91 matrix pinned the reader):
   // every tree must reach a byte fixed point through
@@ -47186,6 +47297,7 @@ RUN(testSchemaJsonPointerRefs);
 	RUN(testJSONPathFilterDifferential);
 	RUN(testSetTransportMatrix);
 	RUN(testADEEncoderMatrix);
+	RUN(testOverPreciseLiteralIdentity);
 	RUN(testJSONPathSyntaxErrorRollback);
 
 	std::cout << "\n--- JSON SAX Parser Tests ---\n";

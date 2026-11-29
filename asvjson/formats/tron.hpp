@@ -935,6 +935,8 @@ asvJSONValue* TronParseState::parseValue(int depth) {
         d = asvStrtod(n.c_str(), &end);
         if (errno == ERANGE || end != n.c_str() + n.size()) return rawNumString();
 #endif
+        if (asvJSONValue::countSigDigits(n.data(), n.size()) >
+            static_cast<size_t>(asvJSONValue::MAX_DOUBLE_SIG_DIGITS)) return rawNumString();
         auto v = asvJSONValue::makeDouble(d);
         if (!v) throw asvJSONError("out of memory");
         return v.release();

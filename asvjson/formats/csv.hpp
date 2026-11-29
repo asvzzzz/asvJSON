@@ -222,7 +222,20 @@ inline std::unique_ptr<asvJSONValue> csvDetectType(std::string_view s) {
 			// keeping the literal's text -- the same outcome as the strtod branch
 			// below (subnormal underflow is a real value, so from_chars succeeds).
 			auto [ptr2, ec2] = std::from_chars(b, s.data() + s.size(), d);
-			if (ec2 == std::errc() && ptr2 == s.data() + s.size()) return asvJSONValue::makeDouble(d);
+			if (ec2 == std::errc() && ptr2 == s.data() + s.size()) {
+				// More significant digits than a double holds exactly: keep the
+				// EXACT literal (raw_number STRING), core parse()'s rule from
+				// wave 63. Typed as a double the cell re-renders a DIFFERENT
+				// number (0.428571428571428554 -> 0.42857142857142855), so the
+				// document stops being a byte fixed point and the digits are lost.
+				if (asvJSONValue::countSigDigits(s.data(), s.size()) >
+				    static_cast<size_t>(asvJSONValue::MAX_DOUBLE_SIG_DIGITS)) {
+					auto r = asvJSONValue::makeString(s.data(), s.size());
+					if (r && s[0] != '+') r->raw_number = true;
+					return r;
+				}
+				return asvJSONValue::makeDouble(d);
+			}
 #else
 			std::string tmp(s);
 			char* end; errno = 0;
@@ -233,8 +246,16 @@ inline std::unique_ptr<asvJSONValue> csvDetectType(std::string_view s) {
 			// stay STRING, but a subnormal result is a real representable
 			// value -- rejecting it would flip a valid number to a string.
 			if (end == tmp.c_str() + tmp.size() && !std::isinf(d) &&
-			    !(errno == ERANGE && d == 0.0))
+			    !(errno == ERANGE && d == 0.0)) {
+				// Same over-precision guard as the from_chars branch above.
+				if (asvJSONValue::countSigDigits(s.data(), s.size()) >
+				    static_cast<size_t>(asvJSONValue::MAX_DOUBLE_SIG_DIGITS)) {
+					auto r = asvJSONValue::makeString(s.data(), s.size());
+					if (r && s[0] != '+') r->raw_number = true;
+					return r;
+				}
 				return asvJSONValue::makeDouble(d);
+			}
 #endif
 		}
 	}

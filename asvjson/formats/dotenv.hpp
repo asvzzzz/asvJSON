@@ -138,6 +138,15 @@ inline std::unique_ptr<asvJSONValue> dotenvParseVal(const std::string& s, bool q
     double d = asvStrtod(s.c_str(), &end);
     if (end && *end == 0 && end == s.c_str() + s.size()) {
       if (errno == ERANGE) return asvJSONValue::makeStringView(std::string_view(s));
+      // Over-precise decimal: keep the exact literal (raw_number STRING), the
+      // core parse() rule (wave 63) - a typed double re-renders a DIFFERENT
+      // number and the round trip silently loses the tail digits.
+      if (asvJSONValue::countSigDigits(s.c_str(), s.size()) >
+          static_cast<size_t>(asvJSONValue::MAX_DOUBLE_SIG_DIGITS)) {
+        auto v = asvJSONValue::makeStringView(std::string_view(s));
+        if (v) v->raw_number = true;
+        return v;
+      }
       return asvJSONValue::makeDouble(d);
     }
   }
@@ -292,6 +301,11 @@ inline void dotenvFormatVal(const asvJSONValue* v, std::string& out) {
     }
     if (!needQuote && !rawNumber) {
       auto bare = dotenvParseVal(std::string(text), false);
+      // Documented drift (wave 107 axis 17): a bare text that re-reads as a
+      // STRING but gains the raw_number flag (an int64-overflow literal) is
+      // left unquoted on purpose, exactly as in INI - the degraded special
+      // types (OBJECTID hex, base64 payloads) are pinned in the bare spelling,
+      // and only the flag differs, not the text.
       if (!bare || bare->type != keep) needQuote = true;
     }
     if (needQuote) {
