@@ -23,6 +23,13 @@ target_include_directories(test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_executable(test_minimal test_minimal.cpp)
 target_include_directories(test_minimal PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 
+# The disable-everything build COMBINED with the sorted map (the probe sw146
+# matrix showed all 27 single-macro builds + the combined ones healthy; this
+# cross of the two configuration axes stays a permanent target).
+add_executable(test_minimal_ordered test_minimal.cpp)
+target_compile_definitions(test_minimal_ordered PRIVATE ASVJSON_USE_ORDERED_MAP)
+target_include_directories(test_minimal_ordered PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+
 # Opt-in sorted std::map build (ASVJSON_USE_ORDERED_MAP): documented in
 # core.hpp, historically compiled by NOTHING - the configuration did not even
 # build (std::map::insert_or_assign returns a pair, the parse loop wanted the
@@ -51,7 +58,7 @@ add_custom_command(TARGET asvjserver POST_BUILD
           $<TARGET_FILE_DIR:asvjserver>/public)
 
 if(MSVC)
-  foreach(tgt examples test test_minimal test_ordered convert asvjserver)
+  foreach(tgt examples test test_minimal test_minimal_ordered test_ordered convert asvjserver)
     target_compile_options(${tgt} PRIVATE /MT$<$<CONFIG:Debug>:d>)
   endforeach()
   # test.cpp is a ~38k-line TU; it exceeds the COFF 65k-section object limit
