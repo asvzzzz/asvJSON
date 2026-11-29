@@ -11,7 +11,11 @@
 //
 // Separators: '=', ':', or the first whitespace. '#'/'!' comment lines.
 // '\' line continuation joins a physical line with the next (the backslash
-// plus the next line's leading whitespace are dropped). Escapes: \\ \t \n \r
+// plus the next line's leading whitespace are dropped) -- but NEVER on a
+// '#'/'!' COMMENT line: there the trailing '\' is ordinary comment text, and
+// a "#x\" used to swallow the following KEY line (data loss, probe sw144;
+// matches the JDK reader, which skips a comment line to its newline).
+// Escapes: \\ \t \n \r
 // \f and \uXXXX (surrogate pairs combined into 4-byte UTF-8). There is no
 // quoting and no inline comment stripping -- a '#' mid-value is plain data.
 // An unescaped trailing whitespace run of a value is stripped on load (the
@@ -296,6 +300,19 @@ inline std::vector<std::string> javapropLogicalLines(std::string_view input) {
     // so one here only means a caller fed us raw input through an exotic path.
     // Keeping it would fold the CR into the key or value. Mirrors INI/dotenv.
     if (!cur.empty() && cur.back() == '\r') cur.pop_back();
+    // A COMMENT line NEVER continues: "#x\" + a key line used to swallow that
+    // key into the comment - silent data loss (probe sw144, same class as the
+    // INI fix). The JDK reader skips a '#'/'!' line to its newline no matter
+    // what the last byte is, so a trailing backslash there is comment text.
+    {
+      size_t k0 = 0;
+      while (k0 < cur.size() && (cur[k0] == ' ' || cur[k0] == '\t' || cur[k0] == '\f')) k0++;
+      if (k0 < cur.size() && (cur[k0] == '#' || cur[k0] == '!')) {
+        logical.push_back(std::move(cur));
+        li++;
+        continue;
+      }
+    }
     for (;;) {
       size_t bs = 0;
       while (bs < cur.size() && cur[cur.size() - 1 - bs] == '\\') bs++;

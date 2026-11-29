@@ -9,6 +9,16 @@
 // The decoder still accepts the historical unescaped and "\[" / "\]" forms,
 // so previously written documents keep parsing.
 //
+// Line continuation: a '\' at the end of a physical line joins the next line,
+// but NEVER inside a COMMENT: a comment line's trailing '\' is ordinary text,
+// and on a value line only a '\' before the unquoted inline-comment start
+// continues (iniLineContinues). A ';x\' used to merge with the following KEY
+// line and silently destroy that key (probe sw144). The encoder also appends
+// a guard space to a comment text ending in '\' so third-party readers that
+// DO continue comment lines cannot eat the next line either - the collector
+// rstrips comment text, so the text reads back byte-exactly and the document
+// stays a fixed point.
+//
 // KNOWN LIMITATIONS (inherent to the format, not encoder defects):
 //   - A non-OBJECT root cannot survive as a root, because fromINI always
 //     builds an object. A scalar root is wrapped under the key "value"; a
@@ -135,6 +145,25 @@ inline size_t iniFindComment(std::string_view s) {
     if (s[i] == ';' || s[i] == '#') return i;
   }
   return std::string_view::npos;
+}
+
+// Does a (iniTrim-ed) physical line END with an active line-continuation
+// backslash? A trailing '\' inside a COMMENT never continues: ';x\' used to
+// swallow the following KEY line into the comment - silent data loss (probe
+// sw144). A comment line starts with ';'/'#'; on a value line the marker must
+// sit before any unquoted inline-comment start. Quote state is irrelevant for
+// the trailing byte itself: k = "ab\ keeps the multi-line-value continuation.
+inline bool iniLineContinues(std::string_view line) {
+  if (line.empty() || line.back() != '\\') return false;
+  if (line[0] == ';' || line[0] == '#') return false;
+  bool inQuote = false;
+  for (size_t i = 0; i + 1 < line.size(); i++) {
+    char c = line[i];
+    if (c == '\\') { i++; continue; }
+    if (c == '"') { inQuote = !inQuote; continue; }
+    if (!inQuote && (c == ';' || c == '#')) return false;  // the tail is comment text
+  }
+  return true;
 }
 
 inline int iniHexVal(char c) noexcept {
@@ -900,7 +929,7 @@ inline std::vector<IniCommentEntry> iniCollectComments(std::string_view input) {
     // handed it to b. Joining also lets a comment above the run bind to the key
     // the run defines, and keeps the inline-comment scan on the whole value.
     std::string joined;
-    if (line.back() == '\\') {
+    if (iniLineContinues(line)) {
       joined.assign(line.substr(0, line.size() - 1));      size_t j = li + 1;
       while (j < lineCount) {
         std::string_view nx = iniTrim(lines[j]);
@@ -1142,6 +1171,18 @@ inline bool iniIsBareChild(const asvJSONValue* v) {
 // Recursively emit object contents for a given section path (prefix).
 // prefix == current section path; emitHeader controls whether to emit a section header.
 
+// A physical line whose LAST byte is a backslash is joined with the next line
+// by the decoder's continuation rule, so a comment line ending in '\' would
+// SWALLOW the following key line - data loss (probe sw144: c's leading comment
+// "backslash\" ate the "c = 3" line). A guard space prevents the join; the
+// collector rstrips comment text, so the text reads back EXACTLY ("x\" stays
+// "x\") and the encoding stays a byte fixed point. Only text that actually
+// ends the physical line needs it.
+inline void iniAppendCommentSeg(std::string& out, std::string_view seg) {
+  out += seg;
+  if (!seg.empty() && seg.back() == '\\') out += ' ';
+}
+
 // Write comment groups as `; `-prefixed lines (INI has no block comments, so
 // multi-line text is line-ified).
 inline void iniWriteCommentLines(std::string& out, const std::vector<Comment>& list) {
@@ -1152,7 +1193,7 @@ inline void iniWriteCommentLines(std::string& out, const std::vector<Comment>& l
       size_t nl = text.find('\n', start);
       std::string_view seg = text.substr(start, nl == std::string_view::npos ? text.size() - start : nl - start);
       out += "; ";
-      out += seg;
+      iniAppendCommentSeg(out, seg);
       out += '\n';
       if (nl == std::string_view::npos) break;
       start = nl + 1;
@@ -1177,9 +1218,13 @@ inline void iniWriteTrailingComments(std::string& out, const std::vector<Comment
   for (const auto& c : trailing)
     if (c.block || c.text.find('\n') != std::string::npos) { allSingle = false; break; }
   if (allSingle) {
-    for (const auto& c : trailing) {
+    for (size_t i = 0; i < trailing.size(); i++) {
       out += " ;";
-      out += c.text;
+      // Only the LAST inline comment ends the physical line - guard only it
+      // (a guard space inside the merged text of a NON-last comment would
+      // drift the text instead of protecting a line end).
+      if (i + 1 == trailing.size()) iniAppendCommentSeg(out, trailing[i].text);
+      else out += trailing[i].text;
     }
     out += '\n';
   } else {
@@ -1753,8 +1798,9 @@ inline bool asvJSON::fromINI(std::string_view input) {
       std::string_view line = iniTrim(rawLine);
       if (line.empty()) continue;
 
-      // Line continuation: if line ends with \, join with next line
-      if (line.back() == '\\') {
+      // Line continuation: if line ends with \, join with next line. A
+      // comment's trailing \ never joins (iniLineContinues - data-loss fix).
+      if (iniLineContinues(line)) {
         std::string continued(line.substr(0, line.size() - 1));
         lineNum++;
         while (lineNum < lines.size()) {

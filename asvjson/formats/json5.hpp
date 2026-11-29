@@ -21,7 +21,12 @@
 // Comments (`//`, `/* */`, `#`) round-trip: json5CollectComments walks the
 // ORIGINAL input text, binds each comment to a node by path, and toJSON5()
 // re-emits it in place (leading above a key/item, same-line trailing after a
-// value, closings before the `}`/`]`). The `#` spelling is re-emitted as `//`
+// value, closings before the `}`/`]`). Line comments end at the SAME four
+// terminators in the converter and in the collector (\n, \r, U+2028, U+2029),
+// and the encoder splits comment TEXT on them with a fresh `//` per line -
+// the collector had a narrower LF-only scan, and a CR inside the text made
+// every re-encode append another `//` pair (unbounded comment growth, sw144).
+// The `#` spelling is re-emitted as `//`
 // (text preserved, marker normalized). A line comment with no following LF
 // runs to end of input, so `{a:1 // c}` / `{a:1 # c}` are errors - the closer
 // sits inside the comment, which is exactly what the spec's grammar says. The paths are length-prefixed
@@ -480,7 +485,23 @@ inline std::string json5ToJson(std::string_view input) {
         if (unc == 0xEF && j + 2 < input.size() && static_cast<unsigned char>(input[j + 1]) == 0xBB &&
             static_cast<unsigned char>(input[j + 2]) == 0xBF) { j += 2; continue; }
         if (nc == '/') {
-          if (j + 1 < input.size() && input[j + 1] == '/') { while (j < input.size() && input[j] != '\n') j++; continue; }
+          if (j + 1 < input.size() && input[j + 1] == '/') {
+            // Same line-terminator set as the main comment skip (\n, \r,
+            // U+2028, U+2029) - stopping only at LF kept the text after a CR
+            // as part of the comment and desynchronized this scan from the
+            // converter (probe sw144).
+            while (j < input.size()) {
+              char nj = input[j];
+              if (nj == '\n' || nj == '\r') break;
+              unsigned char nuc = static_cast<unsigned char>(nj);
+              if (nuc == 0xA8 || nuc == 0xA9) {
+                if (j >= 2 && static_cast<unsigned char>(input[j - 1]) == 0x80 &&
+                    static_cast<unsigned char>(input[j - 2]) == 0xE2) break;
+              }
+              j++;
+            }
+            continue;
+          }
           if (j + 1 < input.size() && input[j + 1] == '*') {
             // Leave j ON the closing '/' (advance by 1, not 2): this is a
             // for-loop, so `continue` runs its own j++. Advancing by 2 here as
@@ -933,9 +954,21 @@ inline std::vector<Json5CommentEntry> json5CollectComments(std::string_view inpu
       if (isLineCmt) {
         size_t start = i + (c == '#' ? 1 : 2);
         size_t j = i + (c == '#' ? 1 : 2);
-        size_t lineEnd = input.find('\n', j);
-        if (lineEnd == std::string_view::npos) lineEnd = n;
-        j = lineEnd;
+        // Stop at the SAME four line terminators the converter's skipLineComment
+        // uses. Stopping only at LF made "//cr<CR>//line" ONE comment whose text
+        // contained the next marker, and each re-encode appended another "//" -
+        // the comment text grew once per round instead of converging (sw144).
+        while (j < n) {
+          char nc2 = input[j];
+          if (nc2 == '\n' || nc2 == '\r') break;
+          unsigned char nuc = static_cast<unsigned char>(nc2);
+          if (nuc == 0xA8 || nuc == 0xA9) {
+            if (j >= 2 && static_cast<unsigned char>(input[j - 1]) == 0x80 &&
+                static_cast<unsigned char>(input[j - 2]) == 0xE2) break;
+          }
+          j++;
+        }
+        size_t lineEnd = j;
         t.block = false;
         auto v = trimEnd(input.substr(start, j - start));
         t.text.assign(v.data(), v.size());
@@ -1125,11 +1158,24 @@ inline void json5SerializeVal(const asvJSONValue* v, std::string& out, int depth
 // Append a line-comment BODY after the caller has written the "//" marker:
 // text containing newlines (only reachable from a programmatically built
 // Comment - the collector never stores one) gets a fresh "//" per line, or
-// the remainder would read back as document content.
+// the remainder would read back as document content. The split set is EXACTLY
+// the json5ToJson line-comment terminator set (see the isLineTerm check in
+// the scanner): \n, \r, U+2028, U+2029. A lone CR used to be copied raw, and
+// "//cr<CR>line" re-read as the comment "cr" plus the token "line" as CODE -
+// toJSON5() emitted a document fromJSON5() rejected (probe sw144).
 inline void json5AppendLineText(std::string& out, const std::string& text) {
   for (size_t i = 0; i < text.size(); i++) {
     out += text[i];
-    if (text[i] == '\n' && i + 1 < text.size()) out += "//";
+    if (i + 1 >= text.size()) continue;
+    if (text[i] == '\n') { out += "//"; continue; }
+    if (text[i] == '\r') { if (text[i + 1] != '\n') out += "//"; continue; }
+    if (text[i] == '\xE2' && i + 3 < text.size() && text[i + 1] == '\x80' &&
+        (text[i + 2] == '\xA8' || text[i + 2] == '\xA9')) {
+      out += text[i + 1];
+      out += text[i + 2];
+      i += 2;
+      out += "//";
+    }
   }
 }
 

@@ -39461,6 +39461,135 @@ TEST(testMergePatchOpaqueSets) {
     ASSERT(s.find("\"k\"") == std::string::npos);  // the null deleted the plain member
   }
 }
+TEST(testCommentHostileTextConvergence) {
+  // Comment TEXTS containing line breaks and trailing backslashes through the
+  // collector/emitter formats (probe sw144). Invariants: the encoder never
+  // emits a document its own parser mis-reads (data-loss class: an INI / Java
+  // Properties comment ending in '\' triggered the line-continuation rule and
+  // swallowed the FOLLOWING KEY LINE; the C++ generator spliced or leaked the
+  // continuation text), every text survives, and the sequence converges to a
+  // byte fixed point without comment-count growth.
+  auto attach = [](asvJSON& j, const char* key, const char* lead) {
+    asvJSONValue* r = j.getRoot();
+    if (r && r->type == asvJSONValue::ARRAY && r->size()) r = r->get(0);
+    if (!r || r->type != asvJSONValue::OBJECT) return;
+    auto it = r->obj->find(std::string_view(key));
+    if (it == r->obj->end()) return;
+    it->second->comments = std::make_unique<Comments>();
+    it->second->comments->leading.push_back(Comment{lead, false});
+  };
+  auto countText = [](const asvJSONValue* v, const char* text) {
+    int n = 0;
+    std::function<void(const asvJSONValue*)> walk = [&](const asvJSONValue* x) {
+      if (!x) return;
+      if (x->comments) {
+        const std::vector<Comment>* lists[4] = { &x->comments->leading, &x->comments->trailing,
+                                                 &x->comments->closing, &x->comments->footing };
+        for (auto* l : lists)
+          for (const auto& c : *l)
+            if (c.text == text) n++;
+      }
+      if (x->type == asvJSONValue::OBJECT && x->obj)
+        for (auto& [k, y] : *x->obj) walk(y.get());
+      else if (x->type == asvJSONValue::ARRAY && x->arr)
+        for (auto& y : *x->arr) walk(y.get());
+    };
+    walk(v);
+    return n;
+  };
+  // --- INI: a leading comment ending in a backslash must not eat the key line
+  {
+    asvJSON j;
+    ASSERT(j.parse(std::string_view(R"({"a":1,"b":2,"c":3})")));
+    attach(j, "c", "backslash\\");
+    std::string e1 = j.toINI();
+    asvJSON k;
+    ASSERT_MSG(k.fromINI(e1), k.getLastError().c_str());
+    std::string m = "INI: the key line after a backslash-ending comment was swallowed: " + e1;
+    ASSERT_MSG(k.getRoot()->size() == 3 && k.getRoot()->get("c") != nullptr, m.c_str());
+    const asvJSONValue* c = k.getRoot()->get("c");
+    ASSERT(c->comments && c->comments->leading.size() == 1);
+    ASSERT_EQ(c->comments->leading[0].text, std::string("backslash\\"));   // text EXACT
+    std::string e2 = k.toINI();
+    ASSERT_EQ(e2, e1);   // byte fixed point from round 1
+  }
+  // --- Java Properties: same continuation hazard on '#' comment lines
+  {
+    asvJSON j;
+    ASSERT(j.parse(std::string_view(R"({"a":1,"b":2,"c":3})")));
+    attach(j, "c", "backslash\\");
+    std::string e1 = j.toJavaProp();
+    asvJSON k;
+    ASSERT_MSG(k.fromJavaProp(e1), k.getLastError().c_str());
+    std::string m = "javaprop: comment continuation swallowed a key: " + e1;
+    ASSERT_MSG(k.getRoot()->size() == 3 && k.getRoot()->get("c") != nullptr, m.c_str());
+    const asvJSONValue* c = k.getRoot()->get("c");
+    ASSERT(c->comments && c->comments->leading.size() == 1);
+    ASSERT_EQ(c->comments->leading[0].text, std::string("backslash\\"));
+    ASSERT_EQ(k.toJavaProp(), e1);
+  }
+  // --- JSON5: a comment text carrying CR must not accumulate markers. The
+  // collector now stops at the SAME four terminators the converter uses, so
+  // "//cr<CR>//line" reads as the two comments "cr" and "line" and the rounds
+  // converge instead of growing another "//" per round (the old failure:
+  // e2 != e3 with the slash count doubling every round).
+  {
+    asvJSON j;
+    ASSERT(j.parse(std::string_view(R"({"a":1,"b":2})")));
+    attach(j, "a", "cr\rline");
+    std::string e1 = j.toJSON5();
+    asvJSON k1;
+    std::string m1 = "json5: CR comment text broke the self-parse: " + e1;
+    ASSERT_MSG(k1.fromJSON5(e1), m1.c_str());
+    std::string e2 = k1.toJSON5();
+    asvJSON k2;
+    std::string m2 = "json5: round 2 broke: " + e2;
+    ASSERT_MSG(k2.fromJSON5(e2), m2.c_str());
+    std::string e3 = k2.toJSON5();
+    ASSERT_EQ(e3, e2);   // no marker growth
+    ASSERT(countText(k1.getRoot(), "cr") >= 1);
+    ASSERT(countText(k1.getRoot(), "line") >= 1);
+  }
+  // --- YAML: a multi-line FOOTING text must not leak bare continuation lines
+  // (the old document died with "Expected ':'").
+  {
+    asvJSON j;
+    ASSERT(j.parse(std::string_view(R"({"a":1,"b":2})")));
+    j.getRoot()->comments = std::make_unique<Comments>();
+    j.getRoot()->comments->footing.push_back(Comment{"multi\n\nblank line", false});
+    std::string e1 = j.toYAML(true);
+    asvJSON k;
+    std::string m = "yaml: multi-line footing broke the self-parse: " + e1;
+    ASSERT_MSG(k.fromYAML(e1), m.c_str());
+    ASSERT_EQ(k.getRoot()->size(), size_t(2));
+    std::string e2 = k.toYAML(true);
+    asvJSON k2;
+    ASSERT(k2.fromYAML(e2));
+    ASSERT_EQ(k2.toYAML(true), e2);   // converged (placement/text stable from round 1)
+    ASSERT(e1.find("#multi") != std::string::npos);
+    ASSERT(e1.find("#blank line") != std::string::npos);
+  }
+  // --- C++ generator: multi-line and backslash-ending comment texts must keep
+  // the generated file parseable AND the members present (no leak to code
+  // lines, no backslash-newline source splicing eating the declaration).
+  {
+    asvJSON j;
+    ASSERT(j.parse(std::string_view(R"({"a":1,"b":2,"c":3})")));
+    attach(j, "c", "line1\nline2");
+    attach(j, "a", "backslash\\");
+    std::string e1 = j.toCpp();
+    asvJSON k;
+    std::string m = "cpp: hostile comment text broke the round trip:\n" + e1;
+    ASSERT_MSG(k.fromCpp(e1), k.getLastError().c_str());
+    const asvJSONValue* root = k.getRoot();
+    ASSERT_MSG(root && root->get("c") != nullptr && root->get("a") != nullptr, m.c_str());
+    std::string e2 = k.toCpp();
+    asvJSON k2;
+    ASSERT(k2.fromCpp(e2));
+    std::string e3 = k2.toCpp();
+    ASSERT_EQ(e3, e2);   // fixed point (one placement round allowed)
+  }
+}
 TEST(testADEEncoderMatrix) {
   // Probe sw130 walked the ADE WRITER (the wave-91 matrix pinned the reader):
   // every tree must reach a byte fixed point through
@@ -47867,6 +47996,7 @@ RUN(testSchemaJsonPointerRefs);
 	RUN(testCppCommentTransportNoGrowth);
 	RUN(testEmptyPatternRegexEnvelope);
 	RUN(testMergePatchOpaqueSets);
+	RUN(testCommentHostileTextConvergence);
 	RUN(testOverPreciseLiteralIdentity);
 	RUN(testJSONPathSyntaxErrorRollback);
 

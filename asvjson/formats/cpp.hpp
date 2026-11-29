@@ -27,7 +27,12 @@
 // variant values where the enum type is used), so a toCpp() -> fromCpp() trip
 // keeps them. A block comment whose text contains a `*/` terminator is emitted
 // with the terminator broken up (`* /`) - otherwise the comment would end
-// early and the rest of the text would become code.
+// early and the rest of the text would become code. A LINE comment whose text
+// contains newlines gets a fresh `//` per line, and a line whose text ends in
+// a backslash gets a guard space: a backslash-newline pair is a C++ SOURCE
+// SPLICE (translation phase 2), so `//x\` directly above a line folds that
+// line - a member declaration - into the comment (probe sw144; the reader
+// then silently lost the field).
 // ONE SITE PER NODE (probe sw139): a node reached as a field value has its
 // comments written at the MEMBER line only - that is the site the reader binds
 // back onto the value. Writing them at the struct header as well duplicated
@@ -245,6 +250,35 @@ inline std::string cppEscapeBlockComment(const std::string& text) {
   return out;
 }
 
+// A line-comment BODY must not leak text past the newline that ends the
+// comment: C++ translation turns a lone CR and a CR+LF pair into newlines, so
+// the raw "//line1<LF>line2" put "line2" on a CODE line - the generated file
+// did not compile and fromCpp read it as garbage (probe sw144). Continuation
+// lines get the indent pad plus the comment marker; a lone CR is normalized
+// to LF so the reader (which splits lines on LF) sees a clean break. A
+// segment ending in a backslash additionally gets a guard SPACE: backslash-
+// newline is a SOURCE-SPLICING pair (translation phase 2), so "//x\" directly
+// above a line splices it into the comment - the generated member vanished
+// from the file. fromCpp keeps comment text verbatim, so the drift to
+// "x\ " is a one-round normalization and the bytes are stable from there.
+inline void cppAppendLineText(std::string& out, const std::string& text, const std::string& pad) {
+  size_t pos = 0;
+  for (;;) {
+    size_t br = text.find_first_of("\n\r", pos);
+    size_t end = (br == std::string::npos) ? text.size() : br;
+    std::string_view seg(text.data() + pos, end - pos);
+    out += seg;
+    if (!seg.empty() && seg.back() == '\\') out += ' ';
+    if (br == std::string::npos) break;
+    pos = br + 1;
+    if (text[br] == '\r' && pos < text.size() && text[pos] == '\n') pos++;  // CRLF: one break
+    if (pos >= text.size()) break;  // trailing break: no empty continuation comment
+    out += '\n';
+    out += pad;
+    out += "//";
+  }
+}
+
 inline void cppEmitComments(std::string& out, const std::vector<Comment>& list,
                             int indent, const CppWriteOptions& o) {
   if (!o.emitComments) return;
@@ -253,16 +287,19 @@ inline void cppEmitComments(std::string& out, const std::vector<Comment>& list,
   for (const auto& c : list) {
     out += pad;
     if (c.block) { out += "/*"; out += cppEscapeBlockComment(c.text); out += "*/\n"; }
-    else { out += "//"; out += c.text; out += '\n'; }
+    else { out += "//"; cppAppendLineText(out, c.text, pad); out += '\n'; }
   }
 }
 
-inline void cppEmitTrailing(std::string& out, const asvJSONValue* v, const CppWriteOptions& o) {
+inline void cppEmitTrailing(std::string& out, const asvJSONValue* v, int indent,
+                            const CppWriteOptions& o) {
   if (!o.emitComments || !v || !v->comments) return;
+  const std::string pad(static_cast<size_t>(indent < 0 ? 0 : indent) *
+                            static_cast<size_t>(o.indentWidth), ' ');
   for (const auto& c : v->comments->trailing) {
     out += ' ';
     if (c.block) { out += "/*"; out += cppEscapeBlockComment(c.text); out += "*/"; }
-    else { out += "//"; out += c.text; }
+    else { out += "//"; cppAppendLineText(out, c.text, pad); }
   }
 }
 
@@ -795,7 +832,7 @@ inline void CppGenerator::renderStruct(const StructDef& s, std::string& out) con
   out += isC() ? "typedef struct " : "struct ";
   out += s.name;
   out += " {";
-  if (!atField && cs) cppEmitTrailing(out, cs, opts_);
+  if (!atField && cs) cppEmitTrailing(out, cs, 0, opts_);
   out += '\n';
   for (const auto& f : s.fields) {
     if (f.src && f.src->comments) cppEmitComments(out, f.src->comments->leading, 1, opts_);
@@ -806,7 +843,7 @@ inline void CppGenerator::renderStruct(const StructDef& s, std::string& out) con
     out += f.suffix;
     if (!f.init.empty() && !isC()) { out += " = "; out += f.init; }
     out += ';';
-    if (f.src) cppEmitTrailing(out, f.src, opts_);
+    if (f.src) cppEmitTrailing(out, f.src, 1, opts_);
     out += '\n';
   }
   if (!atField && cs && cs->comments) cppEmitComments(out, cs->comments->closing, 1, opts_);
@@ -829,7 +866,7 @@ inline void CppGenerator::renderEnum(const EnumDef& e, std::string& out) const {
     out += std::string(static_cast<size_t>(opts_.indentWidth), ' ');
     out += en;
     out += ',';
-    if (src) cppEmitTrailing(out, src, opts_);
+    if (src) cppEmitTrailing(out, src, 1, opts_);
     out += '\n';
   }
   out += "};\n";

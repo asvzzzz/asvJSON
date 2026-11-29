@@ -45,7 +45,13 @@
 //   own decoder binds at most one per value line -- and the extras are dropped.
 //   Emitting them on following lines would not help: a `#` line there carries no
 //   marker of which node it belongs to, so it would re-read as the LEADING
-//   comment of the next node (or the root's footing).
+//   comment of the next node (or the root's footing). A LINE comment whose TEXT
+//   contains a newline (raw API / bridged tree) is split into one `#` line per
+//   text line at every emit site (own-line leading/closing/footing AND the
+//   inline trailing suffix): bare continuation lines were content, not comments,
+//   and a multi-line root footing made toYAML() emit a document fromYAML()
+//   rejected with "Expected ':'" (probe sw144). The fragments re-bind as
+//   separate comments - one placement round, then stable, never growth.
 // * Error messages report the line number RELATIVE to the sub-document being
 //   parsed, not to the input: the recursive entry points (block anchors,
 //   `!!yaml` embeds, explicit-key and block-set gathers) hand yamlParseDocImpl a
@@ -127,7 +133,24 @@ inline std::string yamlTrail(const asvJSONValue* v, bool wc) {
 	// suppressed the whole line and the line comment was dropped too.
 	for (auto it = v->comments->trailing.rbegin(); it != v->comments->trailing.rend(); ++it) {
 		if (it->block) continue;
-		return " #" + it->text;
+		std::string r = " #";
+		// A multi-line text (raw API / bridged trees) must not leak bare
+		// continuation lines after the value: each LF starts a fresh '#' line
+		// at column 0 (comment lines neither open nor close a block frame). On
+		// re-read those bind as leading comments of the NEXT member - text
+		// survives, placement normalizes once (wave 66 tolerance). A lone CR
+		// stays content inside the comment (the YAML CR model, wave 89).
+		size_t pos = 0;
+		bool first = true;
+		for (;;) {
+			size_t nl = it->text.find('\n', pos);
+			if (!first) r += "\n#";
+			if (nl == std::string::npos) { r += it->text.substr(pos); break; }
+			r.append(it->text, pos, nl - pos);
+			first = false;
+			pos = nl + 1;
+		}
+		return r;
 	}
 	return std::string();
 }

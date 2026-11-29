@@ -544,9 +544,22 @@ inline void emitCommentLines(std::string& out, const std::vector<Comment>& list,
 			}
 			out += '\n';
 		} else {
-			out += lineMarker;
-			out += c.text;
-			out += '\n';
+			// Split LINE-form texts on LF too: the raw API can store multi-line
+			// comment text, and "marker + text + LF" emitted the continuation
+			// lines BARE - the YAML collector re-read them as content lines and
+			// the document died with "Expected ':'" (probe sw144, root footing
+			// "multi\n\nblank line"). A lone CR stays content (the YAML model
+			// treats CR as data, wave 89), and the empty-fragment form "#\n"
+			// reads back as an empty comment - both stable.
+			size_t pos = 0;
+			for (;;) {
+				size_t nl = c.text.find('\n', pos);
+				out += lineMarker;
+				if (nl == std::string_view::npos) { out += c.text.substr(pos); out += '\n'; break; }
+				out.append(c.text, pos, nl - pos);
+				out += '\n';
+				pos = nl + 1;
+			}
 		}
 	}
 }
