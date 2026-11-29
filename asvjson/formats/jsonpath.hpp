@@ -56,9 +56,12 @@
 //     $[?(@.items.length() > 2)] are supported, a segment call with an argument
 //     ($.length(@.a), $[?(@.length(@.a))]) is not a path and is reported
 //     invalid; query() yields no result for it. The same holds for
-//     match()/search(): they take two arguments (RFC 9535 2.4.6/2.4.7), so
-//     `$.match()` is not a path either -- isValidPath rejects it and query()
-//     yields no result for it.
+//     match()/search(): they are never path segments -- `$.match()` is not a
+//     path, isValidPath rejects it and query() yields no result for it. In a
+//     filter both take EXACTLY two arguments here; the RFC's optional third
+//     `flags` parameter of search() (2.4.7: i/m/s/x) is a documented
+//     narrowing - search(@.a,"x","i") is rejected by isValidPath and not
+//     evaluated (std::regex has no dotall/extended modes to map s/x to).
 //   - value() as a filter operand formally requires exactly one NodesType
 //     argument (RFC 9535 2.4.8): `value()` with no argument is rejected by
 //     isValidPath() and yields nothing via query(); `value(@.a)` is the correct

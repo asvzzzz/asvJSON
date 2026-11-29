@@ -38247,6 +38247,99 @@ TEST(testJSONPathQuotedNameShorthand) {
 	ASSERT(!asvJSON::isValidPath("$.'a"));
 }
 
+TEST(testJSONPathSpecMatrix) {
+  // Wave 106 axis 9 (probe sw124): RFC 9535 walked against the bookstore
+  // examples plus the library's documented deviations. The code was clean;
+  // one header wording fix (the search() flags narrowing, now explicit).
+  static const char* DOC = R"J({
+    "store": {
+      "book": [
+        {"category": "reference", "author": "Nigel Rees", "title": "Sayings of the Century", "price": 8.95},
+        {"category": "fiction", "author": "Evelyn Waugh", "title": "Sword of Honour", "price": 12.99},
+        {"category": "fiction", "author": "Herman Melville", "title": "Moby Dick", "isbn": "0-553-21311-3", "price": 8.99},
+        {"category": "fiction", "author": "J. R. R. Tolkien", "title": "The Lord of the Rings", "isbn": "0-395-19395-9", "price": 22.99}
+      ],
+      "bicycle": {"color": "red", "price": 19.95}
+    },
+    "expensive": 10
+  })J";
+  asvJSON j;
+  ASSERT(j.parse(DOC));
+  auto sel = [&](const char* p, std::initializer_list<const char*> wants) {
+    std::vector<const asvJSONValue*> r = j.query(p);
+    ASSERT(r.size() == wants.size());
+    size_t k = 0;
+    for (const char* w : wants) {
+      asvJSON t;
+      ASSERT(t.parse(w));
+      ASSERT(valuesEqual(r[k], t.getRoot()));
+      ++k;
+    }
+  };
+  // RFC 9535 Table 2 examples (order: insertion/document order - the
+  // default ObjectMapT walks members in insertion order).
+  sel("$.store.book[*].author", {"\"Nigel Rees\"", "\"Evelyn Waugh\"", "\"Herman Melville\"", "\"J. R. R. Tolkien\""});
+  sel("$..author",              {"\"Nigel Rees\"", "\"Evelyn Waugh\"", "\"Herman Melville\"", "\"J. R. R. Tolkien\""});
+  sel("$..price",               {"8.95", "12.99", "8.99", "22.99", "19.95"});
+  sel("$.store.book[0].title", {"\"Sayings of the Century\""});
+  sel("$.store.book[-1].title",{"\"The Lord of the Rings\""});
+  sel("$.store.book[1:3].title", {"\"Sword of Honour\"", "\"Moby Dick\""});
+  sel("$..book[?@.isbn].title", {"\"Moby Dick\"", "\"The Lord of the Rings\""});
+  // Slices: step, tail, open bounds, negative step (Normalize/Bounds per RFC).
+  sel("$.store.book[0:4:2].title", {"\"Sayings of the Century\"", "\"Moby Dick\""});
+  sel("$.store.book[-2:].title", {"\"Moby Dick\"", "\"The Lord of the Rings\""});
+  sel("$.store.book[:2].title", {"\"Sayings of the Century\"", "\"Sword of Honour\""});
+  sel("$.store.book[3:0:-1].title", {"\"The Lord of the Rings\"", "\"Moby Dick\"", "\"Sword of Honour\""});
+  // Name/union selectors incl. the quoted shorthand (library extension).
+  sel("$['store']['bicycle']['color']", {"\"red\""});
+  sel("$..'book'[0].category", {"\"reference\""});
+  sel("$.store.book[0,2].title", {"\"Sayings of the Century\"", "\"Moby Dick\""});
+  sel("$.store.book[0]['title','price']", {"\"Sayings of the Century\"", "8.95"});
+  // Filters: comparisons, logic, existence, functions.
+  sel("$.store.book[?@.price<=10].title", {"\"Sayings of the Century\"", "\"Moby Dick\""});
+  sel("$.store.book[?@.category=='fiction'].title",
+      {"\"Sword of Honour\"", "\"Moby Dick\"", "\"The Lord of the Rings\""});
+  sel("$.store.book[?@.price<9 || (@.price>20 && @.isbn)].title",
+      {"\"Sayings of the Century\"", "\"Moby Dick\"", "\"The Lord of the Rings\""});
+  sel("$.store.book[?!@.isbn].title", {"\"Sayings of the Century\"", "\"Sword of Honour\""});
+  sel("$.store.book[?length(@.title)>18].title",
+      {"\"Sayings of the Century\"", "\"The Lord of the Rings\""});
+  sel("$.store.book[?match(@.category,'fic.*')].title",
+      {"\"Sword of Honour\"", "\"Moby Dick\"", "\"The Lord of the Rings\""});
+  sel("$.store.book[?search(@.author,'Tolkien')].title", {"\"The Lord of the Rings\""});
+  // Documented narrowing: search()'s optional 3rd `flags` parameter (RFC
+  // 2.4.7) is rejected - validator and evaluator agree (now stated in the
+  // header).
+  ASSERT(!asvJSON::isValidPath("$.store.book[?search(@.author,'TOLKIEN','i')].title"));
+  // Syntax rejects (isValidPath false; query selects nothing).
+  ASSERT(!asvJSON::isValidPath("$.store[]"));
+  ASSERT(!asvJSON::isValidPath("$[1,,2]"));
+  ASSERT(!asvJSON::isValidPath("$[1:2:3:4]"));
+  ASSERT(!asvJSON::isValidPath("$['a"));
+  ASSERT(!asvJSON::isValidPath(".store"));
+  ASSERT(!asvJSON::isValidPath("$**"));
+  ASSERT(!asvJSON::isValidPath("$.length("));
+  // Function terminals (library dialect: zero-arg functions apply to the
+  // CURRENT node; min/max/sum/avg aggregate an ARRAY node; count() is the
+  // single-value existence flag per node; length() counts CODE POINTS).
+  auto lv = j.query("$..book[0].title.length()");
+  ASSERT(lv.size() == 1 && lv[0]->getInt() == 22);
+  asvJSON n;
+  ASSERT(n.parse("{\"nums\":[3,1,2]}"));
+  auto mn = n.query("$.nums.min()");
+  ASSERT(mn.size() == 1 && mn[0]->getInt() == 1);
+  auto sm = n.query("$.nums.sum()");
+  ASSERT(sm.size() == 1 && sm[0]->getInt() == 6);
+  auto av = n.query("$.nums.avg()");
+  ASSERT(av.size() == 1 && av[0]->type == asvJSONValue::DOUBLE && av[0]->getDouble() == 2.0);
+  auto ct = j.query("$.store.book[?count(@.isbn)].title");
+  ASSERT(ct.size() == 2);   // existence semantics: 1/0, not nodelist counts
+  // queryFirst: hit and miss.
+  const asvJSONValue* f = j.queryFirst("$.store.bicycle.color");
+  ASSERT(f && f->getStringView() == std::string_view("red"));
+  ASSERT(j.queryFirst("$.nope.nope") == nullptr);
+}
+
 TEST(testJSONPathSpecFixes) {
 	// -- filter number grammar: `number = (int / "-0") [ frac ] [ exp ]` --
 	{
@@ -46179,6 +46272,7 @@ RUN(testSchemaJsonPointerRefs);
 	RUN(testJSONPathExtras);
 	RUN(testJSONPathValidator);
 	RUN(testJSONPathSpecFixes);
+	RUN(testJSONPathSpecMatrix);
 	RUN(testJSONPathSyntaxErrorRollback);
 
 	std::cout << "\n--- JSON SAX Parser Tests ---\n";
