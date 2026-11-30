@@ -41637,6 +41637,98 @@ TEST(testJsonStreamStrict) {
 // allowNaNInfinity was set, so the same document parsed one way by each parser).
 // Also pins: the partial-BOM finish() message, and the container caps inside
 // JsonSaxToDom (a hand-driven handler cannot grow containers past the caps).
+TEST(testSaxToDomTreeFidelity) {
+	// Probe sw149 matrix: what JsonSaxToDom reproduces from the DOM tree and
+	// what the event model cannot carry (jsonsax.hpp adapter header notes).
+	struct Row {
+		const char* doc;
+		bool sameTree;        // valuesEqual(DOM, adapter)
+		bool textEq;          // DOM serialization == adapter serialization
+		bool reparseBridge;   // parse(adapterText) == DOM tree
+	};
+	static const Row rows[] = {
+		// ordinary values: identical trees
+		{R"({"a":1,"b":"x","c":true,"d":null,"e":1.5,"f":[1,2],"g":{"h":"i"}})", true, true, true},
+		{R"({"m":9223372036854775807,"x2":0.42857142857142855})", true, true, true},
+		// date-shaped string: DOM auto-types, the adapter keeps a plain
+		// STRING (no datetime event) - but the TEXT is identical, and the
+		// re-parse restores the DATETIME node.
+		{R"({"d":"2024-01-01T00:00:00Z"})", false, true, true},
+		// all six envelopes: materialized as plain objects, re-parse
+		// reproduces the typed DOM nodes (wave 79 strict recognition).
+		{R"({"s":{"$set":["x","y"]}})", false, true, true},
+		{R"({"s2":{"$set":[1,2]}})", true, true, true}, // NOT an envelope - plain both sides
+		{R"({"o":{"$oid":"0123456789abcdef01234567"}})", false, true, true},
+		{R"({"b":{"$binary":{"base64":"aGk=","subType":"00"}}})", false, true, true},
+		{R"({"r":{"$regex":"a.c","$options":"i"}})", false, true, true},
+		{R"({"c":{"$customTag":{"name":"n","value":1}}})", false, true, true},
+		// $timestamp: the DOM canonicalizes the envelope (drops "i"), the
+		// adapter keeps the input text; both re-parse to the same node.
+		{R"({"t":{"$timestamp":{"t":5,"i":2}}})", false, false, true},
+		// raw_number literals: the event model has no lossless channel, the
+		// adapter ROUNDS them (unlike the envelope rows the bridge fails).
+		{R"({"n":18446744073709551615})", false, false, false},
+		{R"({"x":0.428571428571428554})", false, false, false},
+		{R"({"big":9999999999999999999999999999999999999999999999999999999999})", false, false, false},
+	};
+	for (const auto& r : rows) {
+		asvJSON dom;
+		ASSERT(dom.parse(std::string_view(r.doc)));
+		std::string dser;
+		dom.getRoot()->serialize(dser, false);
+		JsonSaxParser p;
+		JsonSaxToDom ad;
+		ASSERT(p.parse(std::string_view(r.doc), ad));
+		auto root = ad.getResult();
+		ASSERT(root != nullptr);
+		std::string sser;
+		root->serialize(sser, false);
+		ASSERT_EQ(valuesEqual(dom.getRoot(), root.get()), r.sameTree);
+		ASSERT_EQ(sser == dser, r.textEq);
+		asvJSON back;
+		bool bridge = back.parse(std::string_view(sser)) && valuesEqual(back.getRoot(), dom.getRoot());
+		ASSERT_EQ(bridge, r.reparseBridge);
+	}
+	// the stream parser agrees byte-for-byte with the one-shot one here
+	{
+		const char* doc = R"({"d":"2024-01-01T00:00:00Z","s":{"$set":["x","y"]}})";
+		JsonSaxToDom ad;
+		JsonStreamParser sp(ad);
+		std::string in(doc);
+		for (size_t i = 0; i < in.size(); i++) ASSERT(sp.feed(in.substr(i, 1)));
+		ASSERT(sp.finish());
+		auto root = ad.getResult();
+		ASSERT(root != nullptr);
+		std::string sser;
+		root->serialize(sser, false);
+		asvJSON back;
+		ASSERT(back.parse(std::string_view(sser)));
+		JsonSaxParser p;
+		JsonSaxToDom ad2;
+		ASSERT(p.parse(std::string_view(doc), ad2));
+		auto r2 = ad2.getResult();
+		ASSERT(r2 != nullptr);
+		std::string s2;
+		r2->serialize(s2, false);
+		ASSERT_EQ(sser, s2);
+	}
+	// out-of-model literals are REJECTED identically by all readers (no knob)
+	{
+		const char* docs[] = {R"({"e":1e999})", R"({"n2":NaN})"};
+		for (const char* doc : docs) {
+			asvJSON dom;
+			ASSERT(!dom.parse(std::string_view(doc)));
+			JsonSaxParser p;
+			JsonSaxToDom ad;
+			ASSERT(!p.parse(std::string_view(doc), ad));
+			JsonSaxToDom ad2;
+			JsonStreamParser sp(ad2);
+			(void)sp.feed(std::string_view(doc));  // the error may fire in feed or in finish
+			ASSERT(!sp.finish());
+		}
+	}
+}
+
 TEST(testJsonSaxNumberParity) {
 	std::string huge(400, '9');
 	std::string doc = "[" + huge + "]";
@@ -48059,6 +48151,7 @@ RUN(testSchemaJsonPointerRefs);
 	RUN(testSaxStreamAuditFixes);
 	RUN(testJsonSaxStrict);
 	RUN(testJsonStreamStrict);
+	RUN(testSaxToDomTreeFidelity);
 	RUN(testJsonSaxNumberParity);
 	RUN(testSaxToDom);
 

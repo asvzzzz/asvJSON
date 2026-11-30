@@ -1382,6 +1382,21 @@ private:
 // When driven by hand, the adapter enforces the library caps itself: object /
 // array sizes (MAX_OBJECT_SIZE / MAX_ARRAY_SIZE) and nesting depth
 // (MAX_NESTING_DEPTH, the same container limit both parsers apply).
+//
+// The adapter tree is NOT identical to what the DOM parse() builds (probe
+// sw149, pinned by testSaxToDomTreeFidelity):
+//   - Extended-JSON ENVELOPES ($oid/$binary/$regex/$set/$timestamp/
+//     $customTag) and date-shaped STRINGS are delivered as plain events, so
+//     they materialize as ordinary objects/strings, not typed nodes. The
+//     adapter's TEXT still carries them, so one pass through parse()
+//     reproduces the DOM tree exactly (serialize -> parse -> valuesEqual).
+//   - Number literals the DOM parser stores as raw_number STRINGs (integer
+//     beyond int64, decimals with more than MAX_DOUBLE_SIG_DIGITS significant
+//     digits) are delivered as DOUBLE and ROUNDED: there is no raw-number
+//     SAX event (same narrowing testJsonSaxNumberParity pins for 400-digit
+//     literals), and unlike the envelope rows, a re-parse does NOT recover
+//     the text. Use the DOM parser for documents that must keep such
+//     literals exact.
 
 class JsonSaxToDom : public JsonSaxHandler {
 public:
