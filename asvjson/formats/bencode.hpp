@@ -13,6 +13,17 @@
 // valid UTF-8 and to BINARY otherwise, lists to ARRAY and dictionaries to
 // OBJECT.
 //
+// UTF-8 on encode: a STRING value and a REGEX pattern are written as ordinary
+// byte strings, and the decoder classifies those (valid UTF-8 -> STRING,
+// anything else -> BINARY) -- so writing invalid UTF-8 under a STRING node
+// would decode back as a BINARY, a silent type drift. The encoder therefore
+// refuses such a value ("bencode: invalid UTF-8 in string"), the same rule
+// CBOR/BSON/UBJSON apply. DICTIONARY KEYS are deliberately exempt: bencode
+// keys are raw byte strings with no mandated encoding and the decoder takes
+// them verbatim (no classification), so the bytes round-trip exactly and a
+// decoded .torrent stays re-encodable. BINARY/OBJECTID/EXTENSION payloads
+// are byte strings by design and are not checked.
+//
 // Encoding accepts every value type. INT, STRING, BINARY, ARRAY and OBJECT have
 // native forms; the remaining types are mapped to the closest one (lossy, and
 // spelled out in README.md; it mirrors the plist/BSON mappings):
@@ -205,6 +216,13 @@ inline void bencodeEncode(const asvJSONValue* v, std::string& out, int depth) {
     case T::STRING:
       if (!asvJSONValue::checkStringLen(v->str_data.size()))
         throw asvJSONError("bencode: string too long");
+      // bencode has no string encoding of its own, and the decoder classifies
+      // every byte string: valid UTF-8 -> STRING, anything else -> BINARY.
+      // Writing invalid UTF-8 under a STRING node would decode back as a
+      // BINARY (silent type drift), so refuse instead -- the CBOR/BSON rule.
+      // BINARY payloads are byte strings by design and stay unchecked.
+      if (!isValidUTF8(reinterpret_cast<const uint8_t*>(v->str_data.data()), v->str_data.size()))
+        throw asvJSONError("bencode: invalid UTF-8 in string");
       out += std::to_string(v->str_data.size());
       out += ':';
       out += v->str_data;
@@ -274,6 +292,12 @@ inline void bencodeEncode(const asvJSONValue* v, std::string& out, int depth) {
                                                         : std::string_view(v->str_data);
       if (!asvJSONValue::checkStringLen(pat.size()))
         throw asvJSONError("bencode: string too long");
+      // The pattern is written as an ordinary byte string, so the decoder's
+      // UTF-8 classification applies to it: an invalid sequence would come
+      // back as BINARY instead of the STRING a REGEX degrades to. Refuse --
+      // same rule as the S payload above (CBOR/BSON validate it too).
+      if (!isValidUTF8(reinterpret_cast<const uint8_t*>(pat.data()), pat.size()))
+        throw asvJSONError("bencode: invalid UTF-8 in string");
       out += std::to_string(pat.size());
       out += ':';
       out.append(pat.data(), pat.size());
@@ -313,6 +337,11 @@ inline void bencodeEncode(const asvJSONValue* v, std::string& out, int depth) {
                 });
       out += 'd';
       for (const auto& [k, val] : entries) {
+        // Keys are deliberately NOT UTF-8-checked: bencode keys are raw byte
+        // strings (the spec mandates no encoding) and the decoder takes them
+        // verbatim -- no classification, unlike byte-string VALUES. Rejecting
+        // here would make a decoded .torrent with an exotic key unencodable,
+        // breaking enc(dec(x)). The bytes round-trip exactly as they are.
         out += std::to_string(k.size());
         out += ':';
         out.append(k.data(), k.size());

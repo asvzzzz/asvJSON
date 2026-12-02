@@ -13878,6 +13878,128 @@ TEST(testUBJSONTypedMatrix) {
   }
 }
 
+TEST(testBinaryEncoderUtf8Symmetry) {
+  // UBJSON's spec requires UTF-8 for every string payload - S and H alike
+  // ("this includes the high-precision number type as it is a string-encoded
+  // value") - and 'C' is a single-byte code point (<= 127). bencode's decoder
+  // classifies byte strings (valid UTF-8 -> STRING, anything else -> BINARY),
+  // so writing invalid UTF-8 under a STRING node silently decoded back as
+  // BINARY (type drift). Both encoders now refuse (the CBOR/BSON/MsgPack
+  // rule), the UBJSON decoder validates the same sites on the way in, and
+  // BINARY payloads stay unchecked (byte strings by design). bencode KEYS are
+  // the documented exception: the decoder takes them verbatim, so a decoded
+  // .torrent must stay encodable.
+  auto bytes = [](std::initializer_list<int> bs) {
+    std::string b;
+    for (int x : bs) b += static_cast<char>(static_cast<unsigned char>(x));
+    return b;
+  };
+  auto encThrow = [](auto&& fn, const char* msg) {
+    try { fn(); }
+    catch (const std::exception& e) {
+      ASSERT_MSG(std::string(e.what()).find(msg) != std::string::npos, e.what());
+      return;
+    }
+    throw std::runtime_error(std::string("expected a throw containing: ") + msg);
+  };
+  auto decFail = [&](const std::string& wire, const char* msg) {
+    asvJSON j;
+    ASSERT(!j.fromUBJSON(wire.data(), wire.size()));
+    ASSERT_MSG(j.getLastError().find(msg) != std::string::npos, j.getLastError());
+  };
+  // -- UBJSON encoder refuses invalid UTF-8 (value / REGEX / key / nested) --
+  encThrow([] {
+    std::vector<uint8_t> out;
+    asvJSONValue::makeString("\xC3\x28", 2)->toUBJSON(out);
+  }, "UBJSON invalid UTF-8 in string");
+  encThrow([] {
+    std::vector<uint8_t> out;
+    asvJSONValue::makeRegex("\xC3\x28", nullptr)->toUBJSON(out);
+  }, "UBJSON invalid UTF-8 in string");
+  encThrow([] {
+    std::vector<uint8_t> out;
+    auto o = asvJSONValue::makeObject();
+    o->obj->insert_or_assign(std::string("\xC3\x28", 2), asvJSONValue::makeInt(1));
+    o->toUBJSON(out);
+  }, "UBJSON invalid UTF-8 in key");
+  encThrow([] {
+    std::vector<uint8_t> out;
+    auto a = asvJSONValue::makeArray();
+    a->arr->push_back(asvJSONValue::makeString("\xC3\x28", 2));
+    a->toUBJSON(out);
+  }, "UBJSON invalid UTF-8 in string");
+  // -- UBJSON decoder validates S / H / all three key sites / C on the way in --
+  decFail(bytes({'S', 'i', 0x02, 0xC3, 0x28}), "UBJSON invalid UTF-8 in string");
+  decFail(bytes({'H', 'i', 0x02, 0xC3, 0x28}), "UBJSON invalid UTF-8 in string");
+  decFail(bytes({'{', 'i', 0x02, 0xC3, 0x28, 'Z', '}'}), "UBJSON invalid UTF-8 in key");
+  decFail(bytes({'{', '#', 'i', 0x01, 'i', 0x02, 0xC3, 0x28, 'Z'}), "UBJSON invalid UTF-8 in key");
+  decFail(bytes({'{', '$', 'Z', '#', 'i', 0x01, 'i', 0x02, 0xC3, 0x28}), "UBJSON invalid UTF-8 in key");
+  decFail(bytes({'C', 0xFF}), "UBJSON: char value must not exceed 127");
+  // Valid UTF-8 (and an ASCII 'C') still decode.
+  {
+    auto wire = bytes({'S', 'i', 0x02, 0xD0, 0x9E});
+    asvJSON j;
+    ASSERT(j.fromUBJSON(wire.data(), wire.size()));
+    ASSERT_EQ(std::string(j.getRoot()->getString()), std::string("\xD0\x9E"));
+  }
+  {
+    auto wire = bytes({'C', 'A'});
+    asvJSON j;
+    ASSERT(j.fromUBJSON(wire.data(), wire.size()));
+    ASSERT_EQ(std::string(j.getRoot()->getString()), std::string("A"));
+  }
+  // -- bencode encoder refuses invalid UTF-8 in STRING / REGEX payloads --
+  encThrow([] {
+    std::string out;
+    asvJSONValue::makeString("\xC3\x28", 2)->toBencode(out);
+  }, "bencode: invalid UTF-8 in string");
+  encThrow([] {
+    std::string out;
+    asvJSONValue::makeRegex("\xC3\x28", nullptr)->toBencode(out);
+  }, "bencode: invalid UTF-8 in string");
+  // -- bencode KEYS are exempt: the bytes round-trip verbatim --
+  {
+    auto o = asvJSONValue::makeObject();
+    o->obj->insert_or_assign(std::string("\xC3\x28", 2), asvJSONValue::makeInt(7));
+    std::string enc;
+    o->toBencode(enc);
+    asvJSON j;
+    ASSERT(j.fromBencode(enc));
+    ASSERT(j.getRoot()->hasKey(std::string("\xC3\x28", 2)));
+    ASSERT_EQ(j.getRoot()->get(std::string("\xC3\x28", 2))->getInt(), int64_t(7));
+  }
+  // -- the decoder classification this rule exists for: invalid UTF-8 in,
+  //    BINARY out (so a STRING-encoded payload must never be written) --
+  {
+    asvJSON j;
+    ASSERT(j.fromBencode(std::string("2:\xC3\x28", 4)));
+    ASSERT_EQ(j.getRoot()->type, asvJSONValue::BINARY);
+  }
+  // -- BINARY payloads are byte strings by design: both encoders accept them --
+  {
+    std::vector<uint8_t> u;
+    asvJSONValue::makeBinary(reinterpret_cast<const uint8_t*>("\xC3\x28"), 2)->toUBJSON(u);
+    ASSERT(!u.empty());
+    std::string b;
+    asvJSONValue::makeBinary(reinterpret_cast<const uint8_t*>("\xC3\x28"), 2)->toBencode(b);
+    ASSERT(!b.empty());
+  }
+  // -- valid multibyte UTF-8 round-trips through both formats --
+  {
+    auto s = asvJSONValue::makeString("\xD0\x9E\xE6\x97\xA5", 5);
+    std::vector<uint8_t> u;
+    s->toUBJSON(u);
+    asvJSON j;
+    ASSERT(j.fromUBJSON(u.data(), u.size()));
+    ASSERT_EQ(std::string(j.getRoot()->getString()), std::string("\xD0\x9E\xE6\x97\xA5"));
+    std::string b;
+    s->toBencode(b);
+    asvJSON j2;
+    ASSERT(j2.fromBencode(b));
+    ASSERT_EQ(std::string(j2.getRoot()->getString()), std::string("\xD0\x9E\xE6\x97\xA5"));
+  }
+}
+
 TEST(testPointerLenientTilde) {
   // Probe sw93: the raw pointer API models RFC 6901 exactly EXCEPT one
   // documented leniency: a lone '~' in a token stays LITERAL (the RFC calls
@@ -47905,6 +48027,7 @@ RUN(testCrossFormatSelfConsistency);
 RUN(testBencodeDepthParity);
 	RUN(testBencodeFeatureMatrix);
 RUN(testUBJSONTypedMatrix);
+RUN(testBinaryEncoderUtf8Symmetry);
 	RUN(testUBJSONFeatureMatrix);
 RUN(testPointerLenientTilde);
 RUN(testYamlTaggedFoldAndRecursionBudget);

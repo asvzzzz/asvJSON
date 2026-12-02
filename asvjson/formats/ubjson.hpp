@@ -69,6 +69,19 @@
 // trailing content and are rejected. The encoder never emits typed containers
 // except for BINARY payloads -- it writes plain unbounded `['...']` / `{...}`.
 //
+// UTF-8: the spec requires it for every string payload -- S and H alike ("this
+// includes the high-precision number type as it is a string-encoded value") --
+// and object keys are strings too (only the S marker is omitted). Library-held
+// bytes are not guaranteed to be valid UTF-8 (makeString copies verbatim), so
+// BOTH directions validate: the encoder refuses an S value, a REGEX pattern or
+// a key that is not valid UTF-8, and the decoder refuses an S/H payload, a key
+// or a C char above 127 (a char is a single-byte UTF-8 code point) -- a
+// decoded tree therefore always survives its own toUBJSON(). Failures are
+// named throws ("UBJSON invalid UTF-8 in string" / "... in key", mirroring the
+// BSON/MsgPack/CBOR messages), never a document the other side cannot read.
+// BINARY / OBJECTID / EXTENSION payloads are raw bytes by design and are not
+// checked.
+//
 // Encoding appends. asvJSONValue::toUBJSON(std::vector<uint8_t>&) pushes onto
 // whatever the buffer already holds; it does not clear it. That is the shared
 // convention for the binary encoders (toCBOR, toMessagePack and toBSON behave
@@ -178,6 +191,11 @@ inline void ubjEncode(const asvJSONValue* v, std::vector<uint8_t>& out, int dept
       break;
     }
     case T::STRING:
+      // S payloads must be UTF-8 (spec). Library-held bytes are not
+      // guaranteed to be valid -- validate instead of emitting a document
+      // our own decoder rejects (the CBOR cborWriteText precedent).
+      if (!isValidUTF8(reinterpret_cast<const uint8_t*>(v->str_data.data()), v->str_data.size()))
+        throw asvJSONError("UBJSON invalid UTF-8 in string");
       out.push_back('S');
       ubjWriteLen(static_cast<int64_t>(v->str_data.size()), out);
       out.insert(out.end(), v->str_data.begin(), v->str_data.end());
@@ -231,6 +249,9 @@ inline void ubjEncode(const asvJSONValue* v, std::vector<uint8_t>& out, int dept
       break;
     }
     case T::REGEX:
+      // Written as a whole S payload, so the same UTF-8 rule applies.
+      if (!isValidUTF8(reinterpret_cast<const uint8_t*>(v->str_data.data()), v->str_data.size()))
+        throw asvJSONError("UBJSON invalid UTF-8 in string");
       out.push_back('S');
       ubjWriteLen(static_cast<int64_t>(v->str_data.size()), out);
       out.insert(out.end(), v->str_data.begin(), v->str_data.end());
@@ -253,6 +274,10 @@ inline void ubjEncode(const asvJSONValue* v, std::vector<uint8_t>& out, int dept
         throw asvJSONError("UBJSON: nesting too deep");
       out.push_back('{');
       for (const auto& [k, val] : *v->obj) {
+        // Keys are bare length-prefixed strings, but they are strings: the
+        // spec's UTF-8 requirement covers them and our decoder validates them.
+        if (!isValidUTF8(reinterpret_cast<const uint8_t*>(k.data()), k.size()))
+          throw asvJSONError("UBJSON invalid UTF-8 in key");
         ubjWriteLen(static_cast<int64_t>(k.size()), out);
         out.insert(out.end(), k.begin(), k.end());
         ubjEncode(val.get(), out, depth + 1);
@@ -320,10 +345,20 @@ inline uint64_t ubjReadLen(const uint8_t* data, size_t& pos, size_t dataLen) {
   return v;
 }
 
-inline std::string ubjReadRawString(const uint8_t* data, size_t& pos, size_t dataLen) {
+// The spec requires UTF-8 for every string payload - S and H alike ("this
+// includes the high-precision number type as it is a string-encoded value") -
+// and object keys are strings too, only the S marker is omitted. Library-held
+// bytes are not guaranteed to be valid UTF-8 (makeString copies verbatim), and
+// a decoded tree must survive its own toUBJSON(), which refuses the same bytes:
+// validate on the way IN. `what` names the site so a bad key is not reported
+// as a bad value (the BSON convention).
+inline std::string ubjReadRawString(const uint8_t* data, size_t& pos, size_t dataLen,
+                                    const char* what = "string") {
   uint64_t n = ubjReadLen(data, pos, dataLen);
   if (n > asvJSONValue::MAX_STRING_LEN) throw asvJSONError("UBJSON: string too long");
   if (n > dataLen - pos) throw asvJSONError("UBJSON: truncated string");
+  if (!isValidUTF8(data + pos, static_cast<size_t>(n)))
+    throw asvJSONError(std::string("UBJSON invalid UTF-8 in ") + what);
   std::string s(reinterpret_cast<const char*>(data + pos), static_cast<size_t>(n));
   pos += static_cast<size_t>(n);
   return s;
@@ -414,6 +449,12 @@ inline std::unique_ptr<asvJSONValue> ubjParseScalar(const uint8_t* data, size_t&
     }
     case 'C': {
       if (pos >= dataLen) throw asvJSONError("UBJSON: unexpected end (char)");
+      // Spec: "A char value must not have a decimal value larger than 127" --
+      // a char is a single-byte UTF-8 code point. A larger byte would decode
+      // to a 1-char STRING that the encoder refuses to write back (invalid
+      // UTF-8), so reject it here instead of minting an unreadable tree.
+      if (static_cast<uint8_t>(data[pos]) > 127)
+        throw asvJSONError("UBJSON: char value must not exceed 127");
       char c = static_cast<char>(data[pos++]);
       auto v = asvJSONValue::makeString(&c, 1);
       if (!v) throw asvJSONError("UBJSON: string alloc failed");
@@ -591,7 +632,7 @@ inline std::unique_ptr<asvJSONValue> ubjParseValue(const uint8_t* data, size_t& 
         if (pos >= dataLen) throw asvJSONError("UBJSON: unterminated typed object");
         // No no-op skip: the key-length byte is bare payload -- a 0x4E there
         // is an invalid length marker, not a no-op to consume.
-        std::string key = ubjReadRawString(data, pos, dataLen);
+        std::string key = ubjReadRawString(data, pos, dataLen, "key");
         std::unique_ptr<asvJSONValue> val;
         if (t == 'Z' || t == 'N') val = asvJSONValue::makeNull();
         else if (t == 'T') val = asvJSONValue::makeBool(true);
@@ -610,7 +651,7 @@ inline std::unique_ptr<asvJSONValue> ubjParseValue(const uint8_t* data, size_t& 
       while (count > 0) {
         if (pos >= dataLen) throw asvJSONError("UBJSON: unterminated counted object");
         if (data[pos] == 'N') { pos++; continue; }
-        std::string key = ubjReadRawString(data, pos, dataLen);
+        std::string key = ubjReadRawString(data, pos, dataLen, "key");
         auto val = ubjParseValue(data, pos, dataLen, depth + 1);
         if (!val) throw asvJSONError("UBJSON: object value alloc failed");
         obj->obj->insert_or_assign(key, std::move(val));
@@ -624,7 +665,7 @@ inline std::unique_ptr<asvJSONValue> ubjParseValue(const uint8_t* data, size_t& 
       if (data[pos] == '}') { pos++; break; }
       if (data[pos] == 'N') { pos++; continue; }
       if (obj->obj->size() >= asvJSONValue::MAX_OBJECT_SIZE) throw asvJSONError("UBJSON: object too large");
-      std::string key = ubjReadRawString(data, pos, dataLen);
+      std::string key = ubjReadRawString(data, pos, dataLen, "key");
       auto val = ubjParseValue(data, pos, dataLen, depth + 1);
       if (!val) throw asvJSONError("UBJSON: object value alloc failed");
       obj->obj->insert_or_assign(key, std::move(val));
