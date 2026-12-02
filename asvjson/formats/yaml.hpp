@@ -61,6 +61,19 @@
 //   offset alone, because yamlNormalizeSeqItems INSERTS and rewrites lines
 //   (`- a: 1` becomes `-` + `  a: 1`), so an index no longer maps back to the
 //   original document.
+// * Merge keys (`<<`) are NOT resolved. YAML 1.2 core has no merge key, so a
+//   plain `<<: *anchor` (or `<<: [*a, *b]`) decodes as an ordinary member
+//   whose key is the literal text `<<` and whose value is the already-
+//   resolved mapping: lossless and byte-stable through round-trips (probe
+//   sw152, pinned by testYAMLMergeKeyLiteral), but unlike PyYAML / ruamel /
+//   js-yaml (YAML 1.1 merge semantics) the source members are NOT copied
+//   into the enclosing mapping, so a consumer expecting a merge reads those
+//   keys as absent. The quoted `"<<"` stays literal data in every reading.
+//   Note the asymmetry: the ADE format (ade.hpp, ADE.md) DOES resolve the
+//   unquoted `<<` merge key. A future implementation must be quoting-aware
+//   at the key sites - the intermediate JSON string loses the plain-vs-quoted
+//   distinction, so a tree-level merge would silently destroy a literal
+//   `"<<"` data key.
 // * See also the "YAML Format Notes" section in AGENTS.md.
 
 #include "../core.hpp"

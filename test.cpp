@@ -22552,6 +22552,83 @@ TEST(testYAMLAnchorExpansionGuard) {
   }
 }
 
+TEST(testYAMLMergeKeyLiteral) {
+  // YAML 1.2 core has NO merge key: a plain `<<: *anchor` decodes as an
+  // ordinary member whose key is the literal text `<<` and whose value is
+  // the already-resolved mapping - lossless and byte-stable (probe sw152).
+  // Mainstream loaders (PyYAML / ruamel / js-yaml, YAML 1.1 merge
+  // semantics) instead copy the source members INTO the enclosing mapping,
+  // so a consumer expecting a merge reads `d.x` as absent here. The quoted
+  // `"<<"` is literal data in every reading. This pin freezes the literal
+  // behavior: a future quoting-aware implementation must change this test
+  // together with the yaml.hpp / AGENTS / README docs. ADE (ade.hpp) DOES
+  // resolve unquoted `<<` - see testFromADE's merge-key block.
+  // 1. block alias merge stays data; the explicit sibling is untouched
+  {
+    asvJSON j;
+    ASSERT(j.fromYAML("base: &b\n  x: 1\n  y: 2\nd:\n  <<: *b\n  y: 3\n"));
+    ASSERT(j.getRoot() != nullptr);
+    auto* d = j.getRoot()->get("d");
+    ASSERT(d != nullptr);
+    auto* mv = d->get("<<");
+    ASSERT(mv != nullptr && mv->hasKey("x") && mv->hasKey("y"));
+    ASSERT_EQ(mv->get("x")->getInt(), int64_t(1));
+    ASSERT(d->hasKey("y"));
+    ASSERT_EQ(d->get("y")->getInt(), int64_t(3)); // explicit key wins by staying
+    ASSERT(!d->hasKey("x"));                     // merge NOT applied
+  }
+  // 2. flow form + list of sources kept verbatim as an array value
+  {
+    asvJSON j;
+    ASSERT(j.fromYAML("a: &a {x: 1}\nb: &b {y: 2}\nd: {<<: [*a, *b], z: 3}\n"));
+    auto* d = j.getRoot()->get("d");
+    ASSERT(d != nullptr);
+    auto* mv = d->get("<<");
+    ASSERT(mv != nullptr && mv->type == asvJSONValue::ARRAY && mv->size() == 2);
+    ASSERT(d->hasKey("z"));
+    ASSERT(!d->hasKey("x") && !d->hasKey("y"));
+  }
+  // 3. quoted "<<" is literal in every reading
+  {
+    asvJSON j;
+    ASSERT(j.fromYAML("\"<<\": 5\n"));
+    auto* v = j.getRoot()->get("<<");
+    ASSERT(v != nullptr && v->getInt() == 5);
+  }
+  // 4. a non-mapping merge VALUE stays data - no new error paths
+  {
+    asvJSON j;
+    ASSERT(j.fromYAML("base: &b 5\nd: {<<: *b, y: 1}\n"));
+    auto* mv = j.getRoot()->get("d")->get("<<");
+    ASSERT(mv != nullptr && mv->getInt() == 5);
+    asvJSON j2;
+    ASSERT(j2.fromYAML("base: &b [1, 2]\nd: {<<: *b, y: 1}\n"));
+    auto* sv = j2.getRoot()->get("d")->get("<<");
+    ASSERT(sv != nullptr && sv->type == asvJSONValue::ARRAY && sv->size() == 2);
+  }
+  // 5. byte fixed point: encode -> decode -> encode
+  {
+    asvJSON j;
+    ASSERT(j.fromYAML("base: &b {x: 1, y: 2}\nd:\n  <<: *b\n  y: 3\n"));
+    std::string t1 = j.toYAML();
+    asvJSON k;
+    ASSERT(k.fromYAML(std::string_view(t1)));
+    ASSERT(k.toYAML() == t1);
+    // and the literal `<<` key survives the JSON hop unchanged
+    std::string js = k.serialize();
+    asvJSON m;
+    ASSERT(m.parse(std::string_view(js)));
+    ASSERT(m.serialize() == js);
+    ASSERT(m.getRoot()->get("d")->hasKey("<<"));
+  }
+  // 6. an undefined alias under `<<` is still the ordinary alias error
+  {
+    asvJSON j;
+    ASSERT(!j.fromYAML("d: {<<: *nope, y: 1}\n"));
+    ASSERT(j.getRoot() == nullptr);
+  }
+}
+
 TEST(testTRONExtras) {
   // DATETIME preserves tz_offset_min across a TRON round-trip (encoder used to
   // call fmtDateTimeVal with 3 args and the decoder ignored the offset).
@@ -48140,6 +48217,7 @@ RUN(testTOONReviewFixes);
 RUN(testSpecialTypeEdgeRoundTrips);
 RUN(testYAMLLeadingBlankTrimLinear);
 RUN(testYAMLAnchorExpansionGuard);
+RUN(testYAMLMergeKeyLiteral);
 
 	std::cout << "\n--- TRON Serialization Tests ---\n";
 	RUN(testToTRON);
