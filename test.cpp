@@ -14000,6 +14000,142 @@ TEST(testBinaryEncoderUtf8Symmetry) {
   }
 }
 
+TEST(testDocumentCopyMoveSemantics) {
+  // Probe sw151 (copy/assign/swap state semantics). Two real defects pinned:
+  // (1) the copy ctor / copy assignment ran cloneValue() with NO null check,
+  // so copying a tree deeper than cloneValue's cap (49 raw containers) left a
+  // SILENT EMPTY document with an empty lastError - and copy-assignment
+  // destroyed the target's content first. Now the ctor reports through
+  // lastError and the assignment clones BEFORE committing (target untouched
+  // on failure). (2) The move bodies deliberately reset pos/parseDepth/
+  // formatType/dirty_ on the source (a clean husk) but RETAINED the bool
+  // knobs and lastError while customTagTransform was emptied by the move -
+  // a half-state. Moved-from now equals a default-constructed document
+  // (pathOwned deliberately stays with the source: outstanding
+  // terminal-function results point into it and must not dangle).
+  auto makeChain = [](int n) {
+    auto cur = asvJSONValue::makeInt(1);
+    for (int i = 0; i < n; i++) {
+      auto a = asvJSONValue::makeArray();
+      a->arr->push_back(std::move(cur));
+      cur = std::move(a);
+    }
+    return cur;
+  };
+  // -- copy ctor: knobs / formatType / identity flags survive, copy is clean --
+  {
+    asvJSON src;
+    src.allowNaNInfinity = true;
+    src.validateUTF8 = true;
+    ASSERT(src.parse(R"({"raw":18446744073709551615,"set":{"$set":["a","b"]},"f":1.5})"));
+    auto* rf = src.getByPointer("/f");
+    ASSERT(rf);
+    rf->is_float32 = true;
+    asvJSON cp(src);
+    ASSERT(cp.allowNaNInfinity && cp.validateUTF8);
+    ASSERT_EQ(cp.getFormatType(), src.getFormatType());
+    ASSERT(cp.getRoot() != nullptr);
+    ASSERT(!cp.isChanged());
+    auto* rn = cp.getByPointer("/raw");
+    ASSERT(rn && rn->raw_number);
+    auto* rs = cp.getByPointer("/set");
+    ASSERT(rs && rs->yaml_set);
+    auto* rfs = cp.getByPointer("/f");
+    ASSERT(rfs && rfs->is_float32);
+    ASSERT_EQ(cp.serialize(), src.serialize());
+    // self-copy is a no-op
+    asvJSON self;
+    ASSERT(self.parse(R"({"k":1})"));
+    asvJSON& selfref = self;
+    self = selfref;
+    ASSERT_EQ(self.getInt("k"), 1);
+  }
+  // -- copy of an over-deep raw tree: reported, not a silent empty doc --
+  {
+    asvJSON d48;
+    d48.setRoot(makeChain(48));
+    asvJSON c48(d48);
+    ASSERT(c48.getRoot() != nullptr);
+    ASSERT_EQ(c48.serialize(), d48.serialize());
+    asvJSON d49;
+    d49.setRoot(makeChain(49));
+    asvJSON c49(d49);
+    ASSERT(c49.getRoot() == nullptr);
+    ASSERT_MSG(c49.getLastError().find("copy:") != std::string::npos, c49.getLastError());
+    // copy-assignment from an over-deep source keeps the target's content
+    asvJSON tgt;
+    ASSERT(tgt.parse(R"({"keep":1})"));
+    tgt = d49;
+    ASSERT(tgt.getRoot() != nullptr);
+    ASSERT_EQ(tgt.getInt("keep"), 1);
+    ASSERT_MSG(tgt.getLastError().find("copy:") != std::string::npos, tgt.getLastError());
+    // ...while a legal 48-container chain still copies
+    tgt = d48;
+    ASSERT(tgt.getRoot() != nullptr);
+    ASSERT_EQ(tgt.serialize(), d48.serialize());
+  }
+  // -- move ctor / move assignment: transfer + deterministic husk --
+  {
+    asvJSON m1;
+    m1.allowNaNInfinity = true;
+    m1.validateUTF8 = true;
+    ASSERT(m1.parse(R"({"x":10})"));
+    m1.lastError = "prior";
+    asvJSON m2(std::move(m1));
+    ASSERT_EQ(m2.getInt("x"), 10);
+    ASSERT(m2.allowNaNInfinity && m2.validateUTF8);
+    // moved-from == default-constructed (except pathOwned, checked below)
+    ASSERT(m1.getRoot() == nullptr);
+    ASSERT(!m1.allowNaNInfinity && !m1.validateUTF8);
+    ASSERT(m1.customTagTransform == nullptr);
+    ASSERT(m1.lastError.empty());
+    ASSERT(!m1.isChanged());
+    ASSERT_EQ(m1.getFormatType(), FormatType::Unknown);
+    // reusable
+    ASSERT(m1.parse(R"({"fresh":1})"));
+    ASSERT_EQ(m1.getInt("fresh"), 1);
+    // move assignment: same contract
+    asvJSON m3;
+    m3.allowNaNInfinity = true;
+    ASSERT(m3.parse(R"({"y":20})"));
+    m3.lastError = "prior";
+    asvJSON m4;
+    ASSERT(m4.parse(R"({"z":30})"));
+    m4 = std::move(m3);
+    ASSERT_EQ(m4.getInt("y"), 20);
+    ASSERT(m4.allowNaNInfinity);
+    ASSERT(m3.getRoot() == nullptr);
+    ASSERT(!m3.allowNaNInfinity && m3.lastError.empty() && m3.customTagTransform == nullptr);
+    // self-move-assign is a no-op
+    asvJSON sm;
+    ASSERT(sm.parse(R"({"s":1})"));
+    asvJSON& smref = sm;
+    sm = std::move(smref);
+    ASSERT_EQ(sm.getInt("s"), 1);
+  }
+  // -- outstanding terminal-function results survive a document move --
+  {
+    asvJSON q;
+    ASSERT(q.parse(R"({"s":"hello"})"));
+    auto r1 = q.query("$.s.length()");
+    ASSERT(r1.size() == 1 && r1[0]->getInt() == 5);
+    asvJSON q2(std::move(q));
+    ASSERT(r1.size() == 1 && r1[0]->getInt() == 5);  // pathOwned stayed with source
+    auto r2 = q2.query("$.s.length()");
+    ASSERT(r2.size() == 1 && r2[0]->getInt() == 5);
+  }
+  // -- copy of a failed-parse document keeps null root + copied lastError --
+  {
+    asvJSON f1;
+    ASSERT(!f1.parse("{bad"));
+    ASSERT(!f1.lastError.empty());
+    asvJSON f2(f1);
+    ASSERT(f2.getRoot() == nullptr);
+    ASSERT_EQ(f2.lastError, f1.lastError);
+    ASSERT(!f2.isChanged());
+  }
+}
+
 TEST(testPointerLenientTilde) {
   // Probe sw93: the raw pointer API models RFC 6901 exactly EXCEPT one
   // documented leniency: a lone '~' in a token stays LITERAL (the RFC calls
@@ -48028,6 +48164,7 @@ RUN(testBencodeDepthParity);
 	RUN(testBencodeFeatureMatrix);
 RUN(testUBJSONTypedMatrix);
 RUN(testBinaryEncoderUtf8Symmetry);
+RUN(testDocumentCopyMoveSemantics);
 	RUN(testUBJSONFeatureMatrix);
 RUN(testPointerLenientTilde);
 RUN(testYamlTaggedFoldAndRecursionBudget);

@@ -1808,16 +1808,34 @@ public:
 		  customTagTransform(other.customTagTransform),
 		  formatType(other.formatType) {
 		root = cloneValue(other.root.get());
+		// cloneValue() returns null on OOM / node-budget / depth exhaustion
+		// (nothrow). Report it instead of leaving a silently EMPTY document
+		// with an empty lastError: the copy ctor cannot throw (Code Style),
+		// so the failure surfaces as lastError + null root - the same shape a
+		// failed parse produces. A null root is unambiguous here: it only
+		// happens when the SOURCE had a root that could not be cloned.
+		if (!root && other.root)
+			lastError = "copy: source tree too deep or too large to clone";
 		dirty_ = false;
 	}
 
 	asvJSON& operator=(const asvJSON& other) {
 		if (this != &other) {
+			// Clone FIRST, commit only on success: the old order destroyed
+			// the target's content and then wrote a null root with an empty
+			// lastError when the source tree was too deep/too large to
+			// clone. On failure the target stays completely untouched
+			// (content, knobs, dirty_) except for lastError.
+			auto cloned = cloneValue(other.root.get());
+			if (!cloned && other.root) {
+				lastError = "copy: source tree too deep or too large to clone";
+				return *this;
+			}
 			lastError = other.lastError;
 			allowNaNInfinity = other.allowNaNInfinity;
 			validateUTF8 = other.validateUTF8;
 			customTagTransform = other.customTagTransform;
-			root = cloneValue(other.root.get());
+			root = std::move(cloned);
 			formatType = other.formatType;
 			dirty_ = false;
 		}
@@ -1841,6 +1859,17 @@ public:
 		other.formatType = FormatType::Unknown;
 		other.json = std::string_view();
 		other.dirty_ = false;
+		// A moved-from document is a clean, default-constructed husk (the
+		// reset block above already says so for pos/parseDepth/formatType):
+		// the knobs must not SURVIVE the move while customTagTransform is
+		// emptied by it - that half-state made a reused husk behave like a
+		// permissive parser with no transform. pathOwned deliberately stays
+		// with the source (outstanding terminal-function results point into
+		// it and must not dangle).
+		other.allowNaNInfinity = false;
+		other.validateUTF8 = false;
+		other.customTagTransform = nullptr;
+		other.lastError.clear();
 	}
 
 	asvJSON& operator=(asvJSON&& other) noexcept {
@@ -1861,6 +1890,12 @@ public:
 			other.formatType = FormatType::Unknown;
 			other.json = std::string_view();
 			other.dirty_ = false;
+			// Same moved-from contract as the move ctor: clean husk, knobs
+			// and lastError reset (pathOwned deliberately stays with source).
+			other.allowNaNInfinity = false;
+			other.validateUTF8 = false;
+			other.customTagTransform = nullptr;
+			other.lastError.clear();
 		}
 		return *this;
 	}
