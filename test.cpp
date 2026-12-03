@@ -2560,6 +2560,88 @@ TEST(testSerializePrettyIndentation) {
 	if (indentCount == 0) throw std::runtime_error("no indentation found");
 }
 
+TEST(testSerializePrettyRoundTrip) {
+	// serialize(true) is a SEPARATE code path (serializePretty) from the compact
+	// serialize() that testSerializeRoundTripMatrix (axis 37) walked. The existing
+	// pretty tests only check "has a newline" and the double ".0". This walks each
+	// of the 14 node types + the three identity flags through the PRETTY writer.
+	// Invariants: I1 the pretty output parses; I2 type preserved; I3 valuesEqual to
+	// source; I4 pretty is byte-DETERMINISTIC (two calls identical); I5 byte FIXED
+	// POINT (serializePretty(parsed) == serializePretty(source)).
+	using T = asvJSONValue::Type;
+	auto round = [](std::unique_ptr<asvJSONValue> node) {
+		auto root = asvJSONValue::makeObject();
+		root->obj->emplace("v", std::move(node));
+		asvJSON src;
+		src.setRoot(std::move(root));
+		std::string p1 = src.serialize(true);
+		std::string p2 = src.serialize(true);
+		ASSERT(p1 == p2);                       // I4 deterministic
+		asvJSON back;
+		ASSERT(back.parse(p1));                 // I1 parses
+		const asvJSONValue* sv = src.getRoot()->get("v");
+		const asvJSONValue* bv = back.getRoot()->get("v");
+		ASSERT(sv && bv);
+		if (!sv || !bv) return;
+		ASSERT(sv->type == bv->type);           // I2 type
+		ASSERT(valuesEqual(sv, bv));            // I3 value
+		std::string p3 = back.serialize(true);
+		ASSERT(p1 == p3);                       // I5 fixed point
+	};
+	round(asvJSONValue::makeNull());
+	round(asvJSONValue::makeBool(true));
+	round(asvJSONValue::makeInt(42));
+	round(asvJSONValue::makeDouble(3.5));
+	round(asvJSONValue::makeString("hi", 2));
+	round(asvJSONValue::makeDateTime(1700000000, 123, 300));
+	{
+		uint8_t bin[] = {0xDE, 0x00, 0xBE};
+		round(asvJSONValue::makeBinary(bin, 3));
+	}
+	round(asvJSONValue::makeObjectId(std::string(12, '\x0A')));
+	round(asvJSONValue::makeRegex("pat", "i"));
+	round(asvJSONValue::makeTimestamp(1234567890));
+	{
+		uint8_t p[] = {1, 2, 3};
+		round(asvJSONValue::makeExtension(7, p, 3));
+	}
+	{
+		auto ct = std::make_unique<asvJSONValue>();
+		ct->type = T::CUSTOM_TAG; ct->str_data = "mytag"; ct->custom_value = asvJSONValue::makeInt(42);
+		round(std::move(ct));
+	}
+	{
+		auto o = asvJSONValue::makeObject();
+		o->obj->emplace("a", asvJSONValue::makeInt(1));
+		o->obj->emplace("b", asvJSONValue::makeString("x", 1));
+		round(std::move(o));
+	}
+	{
+		auto a = asvJSONValue::makeArray();
+		a->push(asvJSONValue::makeInt(1));
+		a->push(asvJSONValue::makeBool(false));
+		round(std::move(a));
+	}
+	// identity flags
+	{
+		auto s = asvJSONValue::makeString("18446744073709551615", 20); s->raw_number = true;
+		round(std::move(s));
+	}
+	{
+		auto d = asvJSONValue::makeDouble(1.5); d->is_float32 = true;
+		round(std::move(d));
+	}
+	{
+		auto st = asvJSONValue::makeObject();
+		st->yaml_set = true;
+		st->obj->emplace("a", asvJSONValue::makeNull());
+		st->obj->emplace("b", asvJSONValue::makeNull());
+		round(std::move(st));
+	}
+	round(asvJSONValue::makeObject());
+	round(asvJSONValue::makeArray());
+}
+
 TEST(testGetConstOverloads) {
 	asvJSON json;
 	json.parse(std::string("{\"x\": \"hello\"}"));
@@ -48792,6 +48874,7 @@ int main() {
 	
 	std::cout << "\n--- Serialize Pretty Indentation Tests ---\n";
 	RUN(testSerializePrettyIndentation);
+	RUN(testSerializePrettyRoundTrip);
 	
 	std::cout << "\n--- GetConst Overloads ---\n";
 	RUN(testGetConstOverloads);
