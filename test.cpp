@@ -2861,6 +2861,89 @@ TEST(testRawNodeMutationMatrix) {
 	}
 }
 
+TEST(testValueAccessorMatrix) {
+	// The asvJSONValue accessors are noexcept and type-gated: each returns the
+	// stored value ONLY for its matching type and a safe default otherwise.
+	// Wave 67 (sw60) swept the surface for crashes but never pinned the per-type
+	// VALUE table. Pin: getInt->INT?num:0, getDouble->DOUBLE?dbl:0.0,
+	// getBool->BOOL_VAL?flag:false, getString/View/Len->STRING?str_data:""/0,
+	// getDateTime/getDateTimeMs->DATETIME?ts/ms:0, getBinary->(BINARY|EXTENSION)
+	// ?payload:{}, size->ARRAY/OBJECT count else 0, hasKey->OBJECT member only,
+	// get(key)->OBJECT member only, get(idx)->ARRAY index only (else nullptr).
+	auto nNull = asvJSONValue::makeNull();
+	auto nBool = asvJSONValue::makeBool(true);
+	auto nInt  = asvJSONValue::makeInt(42);
+	auto nDbl  = asvJSONValue::makeDouble(3.5);
+	auto nStr  = asvJSONValue::makeString("hello");
+	auto nDt   = asvJSONValue::makeDateTime(1000, 250, 60);
+	std::vector<uint8_t> pay{1,2,3};
+	auto nBin  = asvJSONValue::makeBinary(pay.data(), pay.size());
+	auto nObj  = asvJSONValue::makeObject();
+	nObj->emplace("k", asvJSONValue::makeInt(7));
+	auto nArr  = asvJSONValue::makeArray();
+	nArr->push(asvJSONValue::makeInt(9));
+
+	// getInt: only INT returns num.
+	ASSERT(nInt->getInt() == 42);
+	ASSERT(nDbl->getInt() == 0);
+	ASSERT(nStr->getInt() == 0);
+	ASSERT(nBool->getInt() == 0);
+	ASSERT(nNull->getInt() == 0);
+
+	// getDouble: only DOUBLE returns dbl.
+	ASSERT(nDbl->getDouble() == 3.5);
+	ASSERT(nInt->getDouble() == 0.0);
+	ASSERT(nStr->getDouble() == 0.0);
+
+	// getBool: only BOOL_VAL returns flag.
+	ASSERT(nBool->getBool() == true);
+	ASSERT(nInt->getBool() == false);
+	auto nFalse = asvJSONValue::makeBool(false);
+	ASSERT(nFalse->getBool() == false);
+
+	// getString family: only STRING.
+	ASSERT(std::string(nStr->getString()) == "hello");
+	ASSERT(nStr->getStringView() == "hello");
+	ASSERT(nStr->getStringLen() == 5);
+	ASSERT(std::string(nInt->getString()) == "");
+	ASSERT(nInt->getStringView().empty());
+	ASSERT(nInt->getStringLen() == 0);
+
+	// getDateTime family: only DATETIME.
+	ASSERT(nDt->getDateTime() == 1000);
+	ASSERT(nDt->getDateTimeMs() == 250);
+	ASSERT(nInt->getDateTime() == 0);
+	ASSERT(nInt->getDateTimeMs() == 0);
+
+	// getBinary: BINARY and EXTENSION return payload; else empty.
+	ASSERT(nBin->getBinary() == pay);
+	ASSERT(nInt->getBinary().empty());
+	auto nExt = asvJSONValue::makeExtension(7, pay.data(), pay.size());
+	ASSERT(nExt->getBinary() == pay);
+
+	// size: ARRAY/OBJECT only.
+	ASSERT(nArr->size() == 1);
+	ASSERT(nObj->size() == 1);
+	ASSERT(nInt->size() == 0);
+	ASSERT(nStr->size() == 0);
+	ASSERT(nNull->size() == 0);
+
+	// hasKey: OBJECT member only.
+	ASSERT(nObj->hasKey("k") == true);
+	ASSERT(nObj->hasKey("nope") == false);
+	ASSERT(nArr->hasKey("k") == false);
+	ASSERT(nInt->hasKey("k") == false);
+
+	// get(key): OBJECT member only; get(idx): ARRAY index only.
+	ASSERT(nObj->get("k") != nullptr && nObj->get("k")->getInt() == 7);
+	ASSERT(nObj->get("nope") == nullptr);
+	ASSERT(nArr->get("k") == nullptr);
+	ASSERT(nInt->get("k") == nullptr);
+	ASSERT(nArr->get(0) != nullptr && nArr->get(0)->getInt() == 9);
+	ASSERT(nArr->get(5) == nullptr);
+	ASSERT(nObj->get(0) == nullptr);
+}
+
 TEST(testGetConstOverloads) {
 	asvJSON json;
 	json.parse(std::string("{\"x\": \"hello\"}"));
@@ -49097,6 +49180,7 @@ int main() {
 	RUN(testJsonProxyMatrix);
 	RUN(testGetNestedPathMatrix);
 	RUN(testRawNodeMutationMatrix);
+	RUN(testValueAccessorMatrix);
 	
 	std::cout << "\n--- GetConst Overloads ---\n";
 	RUN(testGetConstOverloads);
