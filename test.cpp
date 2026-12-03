@@ -1013,6 +1013,199 @@ TEST(testDoubleFormatterDifferential) {
 	}
 }
 
+TEST(testSerializeRoundTripMatrix) {
+	// asvJSONValue::serialize (Extended-JSON) -> core parse() is the transport
+	// backbone of diff()/applyPatch()/merge() and the envelope every text format
+	// embeds for special types. Walk every node type + the three identity flags
+	// through it: type preserved, value equal, byte-deterministic, byte fixed
+	// point. Documented degrades are pinned (not defects).
+	auto roundTrip = [](std::unique_ptr<asvJSONValue> node, bool allowNaN,
+	                   std::string& e1, std::string& e2) -> asvJSON {
+		asvJSON j;
+		auto root = asvJSONValue::makeObject();
+		root->obj->emplace("v", std::move(node));
+		j.setRoot(std::move(root));
+		j.getRoot()->serialize(e1, allowNaN, 1);
+		std::string e1b;
+		j.getRoot()->serialize(e1b, allowNaN, 1);
+		ASSERT(e1 == e1b);  // I4: serialize is byte-deterministic
+		asvJSON d;
+		d.allowNaNInfinity = allowNaN;  // parse() honors the same knob
+		ASSERT(d.parse(e1));            // I1: it parses
+		d.getRoot()->serialize(e2, allowNaN, 1);
+		return d;
+	};
+
+	// Plain scalars: type + value preserved, fixed point.
+	{
+		struct Row { std::unique_ptr<asvJSONValue> node; asvJSONValue::Type want; };
+		std::vector<Row> rows;
+		rows.push_back({asvJSONValue::makeNull(), asvJSONValue::NULL_VAL});
+		rows.push_back({asvJSONValue::makeStringView("hello"), asvJSONValue::STRING});
+		rows.push_back({asvJSONValue::makeInt(42), asvJSONValue::INT});
+		rows.push_back({asvJSONValue::makeInt(INT64_MIN), asvJSONValue::INT});
+		rows.push_back({asvJSONValue::makeBool(true), asvJSONValue::BOOL_VAL});
+		rows.push_back({asvJSONValue::makeDouble(3.5), asvJSONValue::DOUBLE});
+		rows.push_back({asvJSONValue::makeDouble(100000.0), asvJSONValue::DOUBLE});
+		for (auto& r : rows) {
+			auto src = cloneValue(r.node.get());
+			std::string e1, e2;
+			asvJSON d = roundTrip(std::move(r.node), false, e1, e2);
+			const asvJSONValue* v = d.getRoot()->get("v");
+			ASSERT(v && v->type == r.want);
+			ASSERT(valuesEqual(v, src.get()));
+			ASSERT(e1 == e2);  // I5: byte fixed point
+		}
+	}
+
+	// DATETIME: type + all three fields preserved (ms + tz offset).
+	{
+		std::string e1, e2;
+		asvJSON d = roundTrip(asvJSONValue::makeDateTime(1700000000, 123, 300), false, e1, e2);
+		const asvJSONValue* v = d.getRoot()->get("v");
+		ASSERT(v && v->type == asvJSONValue::DATETIME);
+		ASSERT(v->timestamp == 1700000000 && v->datetime_ms == 123 && v->tz_offset_min == 300);
+		ASSERT(e1 == e2);
+	}
+	// BINARY: payload preserved byte-exact (stored in bin_data).
+	{
+		uint8_t bin[] = {0xDE, 0xAD, 0xBE, 0xEF};
+		std::string e1, e2;
+		asvJSON d = roundTrip(asvJSONValue::makeBinary(bin, 4), false, e1, e2);
+		const asvJSONValue* v = d.getRoot()->get("v");
+		ASSERT(v && v->type == asvJSONValue::BINARY);
+		std::string got(v->bin_data.begin(), v->bin_data.end());
+		ASSERT(got == std::string("\xDE\xAD\xBE\xEF", 4));
+		ASSERT(e1 == e2);
+	}
+	// Empty BINARY keeps its type (not collapsed to STRING/null).
+	{
+		uint8_t dummy = 0;
+		std::string e1, e2;
+		asvJSON d = roundTrip(asvJSONValue::makeBinary(&dummy, 0), false, e1, e2);
+		const asvJSONValue* v = d.getRoot()->get("v");
+		ASSERT(v && v->type == asvJSONValue::BINARY);
+		ASSERT(e1 == e2);
+	}
+	// EXTENSION: ext_type preserved.
+	{
+		uint8_t ext[] = {0x01, 0x02, 0x03};
+		std::string e1, e2;
+		asvJSON d = roundTrip(asvJSONValue::makeExtension(7, ext, 3), false, e1, e2);
+		const asvJSONValue* v = d.getRoot()->get("v");
+		ASSERT(v && v->type == asvJSONValue::EXTENSION);
+		ASSERT(v->ext_type == 7);
+		ASSERT(e1 == e2);
+	}
+	// OBJECTID: 12 raw bytes (internal str_data form).
+	{
+		std::string e1, e2;
+		asvJSON d = roundTrip(asvJSONValue::makeObjectId(std::string(12, '\x0A')), false, e1, e2);
+		const asvJSONValue* v = d.getRoot()->get("v");
+		ASSERT(v && v->type == asvJSONValue::OBJECTID);
+		ASSERT(e1 == e2);
+	}
+	// TIMESTAMP: value preserved.
+	{
+		std::string e1, e2;
+		asvJSON d = roundTrip(asvJSONValue::makeTimestamp(1234567890), false, e1, e2);
+		const asvJSONValue* v = d.getRoot()->get("v");
+		ASSERT(v && v->type == asvJSONValue::TIMESTAMP);
+		ASSERT(v->num == 1234567890);
+		ASSERT(e1 == e2);
+	}
+	// REGEX: clean pattern + options.
+	{
+		std::string e1, e2;
+		asvJSON d = roundTrip(asvJSONValue::makeRegex("a.c", "i"), false, e1, e2);
+		const asvJSONValue* v = d.getRoot()->get("v");
+		ASSERT(v && v->type == asvJSONValue::REGEX);
+		ASSERT(e1 == e2);
+	}
+	// CUSTOM_TAG: name + nested value preserved.
+	{
+		auto ct = std::make_unique<asvJSONValue>();
+		ct->type = asvJSONValue::CUSTOM_TAG;
+		ct->str_data = "mytag";
+		ct->custom_value = asvJSONValue::makeInt(42);
+		std::string e1, e2;
+		asvJSON d = roundTrip(std::move(ct), false, e1, e2);
+		const asvJSONValue* v = d.getRoot()->get("v");
+		ASSERT(v && v->type == asvJSONValue::CUSTOM_TAG);
+		ASSERT(v->str_data == "mytag");
+		ASSERT(v->custom_value && v->custom_value->type == asvJSONValue::INT && v->custom_value->num == 42);
+		ASSERT(e1 == e2);
+	}
+
+	// Identity flags.
+	// raw_number STRING: serialize writes the bare literal, parse restores the flag.
+	{
+		auto s = asvJSONValue::makeStringView("18446744073709551615");
+		s->raw_number = true;
+		std::string e1, e2;
+		asvJSON d = roundTrip(std::move(s), false, e1, e2);
+		const asvJSONValue* v = d.getRoot()->get("v");
+		ASSERT(v && v->type == asvJSONValue::STRING && v->raw_number);
+		ASSERT(e1 == e2);
+	}
+	// yaml_set OBJECT (sole-key all-string envelope): flag restored.
+	{
+		auto set = asvJSONValue::makeObject();
+		set->obj->emplace("a", asvJSONValue::makeNull());
+		set->obj->emplace("b", asvJSONValue::makeNull());
+		set->yaml_set = true;
+		std::string e1, e2;
+		asvJSON d = roundTrip(std::move(set), false, e1, e2);
+		const asvJSONValue* v = d.getRoot()->get("v");
+		ASSERT(v && v->type == asvJSONValue::OBJECT && v->yaml_set);
+		ASSERT(e1 == e2);
+	}
+	// is_float32: flag NOT identity-bearing (wave 20/61); value exact, DOUBLE.
+	{
+		auto f = asvJSONValue::makeDouble(0.5);
+		f->is_float32 = true;
+		std::string e1, e2;
+		asvJSON d = roundTrip(std::move(f), false, e1, e2);
+		const asvJSONValue* v = d.getRoot()->get("v");
+		ASSERT(v && v->type == asvJSONValue::DOUBLE);
+		ASSERT(v->getDouble() == 0.5);
+		ASSERT(e1 == e2);
+	}
+
+	// NaN: needs allowNaNInfinity on both ends; judged by fixed point only.
+	{
+		std::string e1, e2;
+		asvJSON d = roundTrip(asvJSONValue::makeDouble(std::nan("")), true, e1, e2);
+		const asvJSONValue* v = d.getRoot()->get("v");
+		ASSERT(v && v->type == asvJSONValue::DOUBLE);
+		ASSERT(e1 == e2);
+	}
+
+	// Documented degrades (pinned, not defects).
+	// DATETIME past gmtimeSafe's window renders the JSON STRING "null" and
+	// re-reads as STRING (the serializer quotes fmtDateTimeVal's "null" text).
+	{
+		std::string e1, e2;
+		asvJSON d = roundTrip(asvJSONValue::makeDateTime((time_t)4e18), false, e1, e2);
+		const asvJSONValue* v = d.getRoot()->get("v");
+		ASSERT(v && v->type == asvJSONValue::STRING);
+		ASSERT(e1 == std::string("{\"v\":\"null\"}"));
+		ASSERT(e1 == e2);
+	}
+	// REGEX with a NUL in the pattern: recognition refuses it (wave 78), the
+	// envelope stays a plain OBJECT with the byte-exact envelope text preserved.
+	{
+		auto re = asvJSONValue::makeRegex("a", "i");
+		re->str_data = std::string("a\0b\0i", 5);  // multi-NUL str_data
+		std::string e1, e2;
+		asvJSON d = roundTrip(std::move(re), false, e1, e2);
+		const asvJSONValue* v = d.getRoot()->get("v");
+		ASSERT(v && v->type == asvJSONValue::OBJECT);  // not a REGEX
+		ASSERT(e1 == std::string("{\"v\":{\"$regex\":\"a\\u0000b\",\"$options\":\"i\"}}"));
+		ASSERT(e1 == e2);
+	}
+}
+
 TEST(testWriteReadFile) {
 	asvJSON json;
 	json.putString("name", "Test");
@@ -48094,6 +48287,7 @@ int main() {
 	RUN(testSerializeDoubleDotZero);
 	RUN(testFormatDoubleDotZero);
 	RUN(testDoubleFormatterDifferential);
+	RUN(testSerializeRoundTripMatrix);
 	
 	std::cout << "\n--- File Tests ---\n";
 	RUN(testWriteReadFile);
