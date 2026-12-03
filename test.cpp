@@ -2642,6 +2642,88 @@ TEST(testSerializePrettyRoundTrip) {
 	round(asvJSONValue::makeArray());
 }
 
+TEST(testJsonProxyMatrix) {
+	// JsonProxy is the read-only chaining surface returned by operator[] (string
+	// and size_t). It had no direct per-type matrix (testIteratorAPI only walks
+	// object/array iteration). Pin: (a) a null proxy (missing key) returns safe
+	// defaults and never crashes; (b) chaining through a missing intermediate
+	// yields a null proxy; (c) operator[](string) on a non-object and
+	// operator[](size_t) on a non-array yield a null proxy; (d) for each present
+	// node type type() matches and the matching accessor returns the right value;
+	// (e) size()/hasKey() follow the documented type rules; (f) object begin/end
+	// and array values() iterate; (g) operator asvJSONValue*() conversion.
+	using T = asvJSONValue::Type;
+	asvJSON j;
+	j.parse(std::string(R"({"s":"hi","i":42,"d":3.5,"b":true,"n":null,"obj":{"x":1,"y":2},"arr":[10,20,30]})"));
+	// (a) null proxy safe defaults
+	{
+		auto p = j["missing"];
+		ASSERT(!(bool)p);
+		ASSERT(p.getString() == std::string(""));
+		ASSERT(p.getStringView().empty());
+		ASSERT(p.getInt() == 0);
+		ASSERT(p.getDouble() == 0.0);
+		ASSERT(p.getBool() == false);
+		ASSERT(p.isNull() == true);
+		ASSERT(p.type() == T::NULL_VAL);
+		ASSERT(p.size() == 0);
+		ASSERT(p.hasKey("anything") == false);
+	}
+	// (b) chaining through a missing intermediate yields a null proxy, no crash
+	{
+		auto p = j["missing"]["deeper"][0]["even_deeper"];
+		ASSERT(!(bool)p);
+		ASSERT(p.getInt() == 0);
+		ASSERT(p.type() == T::NULL_VAL);
+	}
+	// (c) wrong-kind indexing yields a null proxy
+	ASSERT(!(bool)j["i"]["sub"]);
+	ASSERT(!(bool)j["arr"]["sub"]);
+	ASSERT(!(bool)j["obj"][0]);
+	ASSERT(!(bool)j["s"][0]);
+	ASSERT(!(bool)j["arr"][999]);
+	// (d) present node types: type() + matching accessor
+	ASSERT(j["s"].type() == T::STRING && j["s"].getString() == std::string("hi"));
+	ASSERT(j["i"].type() == T::INT && j["i"].getInt() == 42);
+	ASSERT(j["d"].type() == T::DOUBLE && j["d"].getDouble() == 3.5);
+	ASSERT(j["b"].type() == T::BOOL_VAL && j["b"].getBool() == true);
+	ASSERT(j["n"].type() == T::NULL_VAL && j["n"].isNull());
+	ASSERT(j["obj"].type() == T::OBJECT);
+	ASSERT(j["arr"].type() == T::ARRAY);
+	// cross-accessor safe defaults on a present node of the wrong type
+	ASSERT(j["i"].getString() == std::string(""));
+	ASSERT(j["s"].getInt() == 0);
+	ASSERT(j["s"].getBool() == false);
+	// (e) size()/hasKey() type rules
+	ASSERT(j["obj"].size() == 2);
+	ASSERT(j["arr"].size() == 3);
+	ASSERT(j["i"].size() == 0);
+	ASSERT(j["s"].size() == 0);
+	ASSERT(j["obj"].hasKey("x") == true);
+	ASSERT(j["obj"].hasKey("zz") == false);
+	ASSERT(j["arr"].hasKey("x") == false);
+	ASSERT(j["i"].hasKey("x") == false);
+	// (f) object iteration via begin/end visits all members
+	{
+		int n = 0; bool sawX = false, sawY = false;
+		for (auto& [k, v] : j["obj"]) { ++n; if (k == "x") sawX = true; if (k == "y") sawY = true; }
+		ASSERT(n == 2 && sawX && sawY);
+	}
+	// array iteration via values()
+	{
+		int64_t sum = 0; int n = 0;
+		for (auto& v : j["arr"].values()) { sum += v->getInt(); ++n; }
+		ASSERT(n == 3 && sum == 60);
+	}
+	// (g) operator asvJSONValue*() conversion + operator bool on present
+	{
+		auto p = j["i"];
+		asvJSONValue* raw = p;
+		ASSERT(raw && raw->type == T::INT);
+		ASSERT((bool)p);
+	}
+}
+
 TEST(testGetConstOverloads) {
 	asvJSON json;
 	json.parse(std::string("{\"x\": \"hello\"}"));
@@ -48875,6 +48957,7 @@ int main() {
 	std::cout << "\n--- Serialize Pretty Indentation Tests ---\n";
 	RUN(testSerializePrettyIndentation);
 	RUN(testSerializePrettyRoundTrip);
+	RUN(testJsonProxyMatrix);
 	
 	std::cout << "\n--- GetConst Overloads ---\n";
 	RUN(testGetConstOverloads);
