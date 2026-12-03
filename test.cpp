@@ -3054,6 +3054,83 @@ TEST(testDocumentMutationMatrix) {
 	}
 }
 
+TEST(testApplyPatchOpsMatrix) {
+	// diff() only ever generates add/remove/replace (pinned by
+	// testDiffPerTypeMatrix). applyPatch also implements move/copy/test and the
+	// RFC 6902 add/replace placement rules (modes 1/2 of the private
+	// setByPointerRFC). A clean per-op table had never been pinned. Pin: add
+	// inserts an object member, INSERTS at an array index (shifts right),
+	// APPENDS past the end (no null padding), and REJECTS a missing parent (wave
+	// 65); replace needs an existing target; remove needs an existing member;
+	// move relocates and RESTORES the source when the destination is rejected
+	// (no half-write, wave 58/65); copy keeps the source; test passes silently
+	// and rejects a mismatch/missing target; a later failing op does NOT roll
+	// back earlier ones (partial apply); a special-type value rides the op with
+	// its type (clone fidelity).
+	auto apply = [](asvJSON& j, const char* p) { asvJSON pj; pj.parse(p); return j.applyPatch(pj); };
+	// (a) add
+	{ asvJSON j; j.parse("{\"a\":1}");
+	  ASSERT(apply(j, "[{\"op\":\"add\",\"path\":\"/b\",\"value\":2}]"));
+	  ASSERT(j.serialize() == "{\"a\":1,\"b\":2}"); }
+	{ asvJSON j; j.parse("[10,20,30]");
+	  ASSERT(apply(j, "[{\"op\":\"add\",\"path\":\"/1\",\"value\":99}]"));
+	  ASSERT(j.serialize() == "[10,99,20,30]"); }   // inserts, shifts right
+	{ asvJSON j; j.parse("[1,2]");
+	  ASSERT(apply(j, "[{\"op\":\"add\",\"path\":\"/5\",\"value\":7}]"));
+	  ASSERT(j.serialize() == "[1,2,7]"); }          // appends, no padding
+	{ asvJSON j; j.parse("{}");
+	  ASSERT(!apply(j, "[{\"op\":\"add\",\"path\":\"/a/b\",\"value\":1}]"));
+	  ASSERT(j.serialize() == "{}"); }               // parent must exist
+	// (b) replace
+	{ asvJSON j; j.parse("{\"a\":1}");
+	  ASSERT(apply(j, "[{\"op\":\"replace\",\"path\":\"/a\",\"value\":5}]"));
+	  ASSERT(j.serialize() == "{\"a\":5}"); }
+	{ asvJSON j; j.parse("{\"a\":1}");
+	  ASSERT(!apply(j, "[{\"op\":\"replace\",\"path\":\"/z\",\"value\":5}]")); }
+	// (c) remove
+	{ asvJSON j; j.parse("{\"a\":1,\"b\":2}");
+	  ASSERT(apply(j, "[{\"op\":\"remove\",\"path\":\"/a\"}]"));
+	  ASSERT(j.serialize() == "{\"b\":2}"); }
+	{ asvJSON j; j.parse("{\"a\":1}");
+	  ASSERT(!apply(j, "[{\"op\":\"remove\",\"path\":\"/z\"}]")); }
+	// (d) move
+	{ asvJSON j; j.parse("{\"a\":1}");
+	  ASSERT(apply(j, "[{\"op\":\"move\",\"from\":\"/a\",\"path\":\"/b\"}]"));
+	  ASSERT(j.serialize() == "{\"b\":1}"); }
+	{ asvJSON j; j.parse("[1,2,3]");
+	  ASSERT(apply(j, "[{\"op\":\"move\",\"from\":\"/0\",\"path\":\"/2\"}]"));
+	  ASSERT(j.serialize() == "[2,3,1]"); }
+	{ asvJSON j; j.parse("{\"a\":1}");
+	  ASSERT(!apply(j, "[{\"op\":\"move\",\"from\":\"/z\",\"path\":\"/b\"}]"));
+	  ASSERT(j.serialize() == "{\"a\":1}"); }
+	{ asvJSON j; j.parse("{\"a\":1}");
+	  ASSERT(!apply(j, "[{\"op\":\"move\",\"from\":\"/a\",\"path\":\"/x/y\"}]"));
+	  ASSERT(j.serialize() == "{\"a\":1}"); }        // source restored
+	// (e) copy
+	{ asvJSON j; j.parse("{\"a\":1}");
+	  ASSERT(apply(j, "[{\"op\":\"copy\",\"from\":\"/a\",\"path\":\"/b\"}]"));
+	  ASSERT(j.serialize() == "{\"a\":1,\"b\":1}"); }
+	{ asvJSON j; j.parse("{\"a\":1}");
+	  ASSERT(!apply(j, "[{\"op\":\"copy\",\"from\":\"/z\",\"path\":\"/b\"}]")); }
+	// (f) test
+	{ asvJSON j; j.parse("{\"a\":1}");
+	  ASSERT(apply(j, "[{\"op\":\"test\",\"path\":\"/a\",\"value\":1}]"));
+	  ASSERT(j.serialize() == "{\"a\":1}"); }
+	{ asvJSON j; j.parse("{\"a\":1}");
+	  ASSERT(!apply(j, "[{\"op\":\"test\",\"path\":\"/a\",\"value\":2}]")); }
+	{ asvJSON j; j.parse("{\"a\":1}");
+	  ASSERT(!apply(j, "[{\"op\":\"test\",\"path\":\"/z\",\"value\":1}]")); }
+	// (g) partial apply: earlier op applied, later op fails -> false, no rollback
+	{ asvJSON j; j.parse("{}");
+	  ASSERT(!apply(j, "[{\"op\":\"add\",\"path\":\"/a\",\"value\":1},{\"op\":\"remove\",\"path\":\"/z\"}]"));
+	  ASSERT(j.serialize() == "{\"a\":1}"); }
+	// (h) special-type value rides the op with its type
+	{ asvJSON j; j.parse("{}");
+	  ASSERT(apply(j, "[{\"op\":\"add\",\"path\":\"/d\",\"value\":{\"$timestamp\":{\"t\":5,\"i\":9}}}]"));
+	  const asvJSONValue* d = j.getByPointer("/d");
+	  ASSERT(d && d->type == asvJSONValue::TIMESTAMP && d->num == 5); }
+}
+
 TEST(testGetConstOverloads) {
 	asvJSON json;
 	json.parse(std::string("{\"x\": \"hello\"}"));
@@ -49292,6 +49369,7 @@ int main() {
 	RUN(testRawNodeMutationMatrix);
 	RUN(testValueAccessorMatrix);
 	RUN(testDocumentMutationMatrix);
+	RUN(testApplyPatchOpsMatrix);
 	
 	std::cout << "\n--- GetConst Overloads ---\n";
 	RUN(testGetConstOverloads);
