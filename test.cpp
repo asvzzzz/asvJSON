@@ -3202,6 +3202,81 @@ TEST(testFactoryFieldMatrix) {
 	  ASSERT(asvJSONValue::makeRegex(nullptr, "i") == nullptr); }
 }
 
+TEST(testValueMoveSemantics) {
+	// Axis 33 covered the DOCUMENT copy/move; the value node's own move (it owns
+	// obj/arr/custom_value unique_ptrs + str_data/bin_data + comments) had never
+	// been pinned as a clean matrix. The move ctor/assign transfer every field and
+	// reset the source to a NULL_VAL husk. The subtle part: the scalar payload is
+	// an anonymous union {num; dbl; timestamp}, and copyScalar memcpy's sizeof(num)
+	// (8 bytes), so DOUBLE and DATETIME ride through the INT-named copy.
+	// (1) move ctor: DOUBLE union scalar rides through the INT-named copy
+	{ auto a = asvJSONValue::makeDouble(2.5);
+	  asvJSONValue b(std::move(*a));
+	  ASSERT(b.type == asvJSONValue::DOUBLE && b.dbl == 2.5);
+	  ASSERT(a->type == asvJSONValue::NULL_VAL); }
+	// (2) move assign: DATETIME timestamp + ms + tz all transfer; source reset
+	{ auto a = asvJSONValue::makeDateTime(100, 250, 300);
+	  asvJSONValue b = std::move(*asvJSONValue::makeNull());
+	  b = std::move(*a);
+	  ASSERT(b.type == asvJSONValue::DATETIME && b.timestamp == 100 && b.datetime_ms == 250 && b.tz_offset_min == 300);
+	  ASSERT(a->type == asvJSONValue::NULL_VAL && a->datetime_ms == 0 && a->tz_offset_min == 0); }
+	// (3) identity flags transfer, source cleared
+	{ auto a = asvJSONValue::makeString("18446744073709551615");
+	  a->raw_number = true;
+	  asvJSONValue b(std::move(*a));
+	  ASSERT(b.type == asvJSONValue::STRING && b.raw_number == true && b.str_data == "18446744073709551615");
+	  ASSERT(a->raw_number == false); }
+	{ auto a = asvJSONValue::makeDouble(1.0);
+	  a->is_float32 = true;
+	  asvJSONValue b(std::move(*a));
+	  ASSERT(b.is_float32 == true);
+	  ASSERT(a->is_float32 == false); }
+	{ auto a = asvJSONValue::makeObject();
+	  a->yaml_set = true;
+	  a->obj->emplace("k", asvJSONValue::makeNull());
+	  asvJSONValue b(std::move(*a));
+	  ASSERT(b.type == asvJSONValue::OBJECT && b.yaml_set == true && b.obj && b.obj->size() == 1);
+	  ASSERT(a->yaml_set == false); }
+	// (4) custom_value (nested) transfers; moved node == a twin
+	{ auto mk = [] { auto v = asvJSONValue::makeObject();
+	                 v->type = asvJSONValue::CUSTOM_TAG; v->str_data = "tag";
+	                 v->custom_value = asvJSONValue::makeInt(5); return v; };
+	  auto a = mk(); auto twin = mk();
+	  asvJSONValue b(std::move(*a));
+	  ASSERT(b.type == asvJSONValue::CUSTOM_TAG && b.str_data == "tag" && b.custom_value && b.custom_value->num == 5);
+	  ASSERT(b == *twin); }
+	// (5) ARRAY container transfers positionally; source arr null
+	{ auto a = asvJSONValue::makeArray();
+	  a->arr->push_back(asvJSONValue::makeInt(1));
+	  a->arr->push_back(asvJSONValue::makeInt(2));
+	  auto twin = asvJSONValue::makeArray();
+	  twin->arr->push_back(asvJSONValue::makeInt(1));
+	  twin->arr->push_back(asvJSONValue::makeInt(2));
+	  asvJSONValue b = std::move(*a);
+	  ASSERT(b.type == asvJSONValue::ARRAY && b.arr && b.arr->size() == 2 && b == *twin);
+	  ASSERT(a->arr == nullptr); }
+	// (6) comments metadata transfers; source comments null
+	{ auto a = asvJSONValue::makeInt(7);
+	  a->comments = std::make_unique<Comments>();
+	  a->comments->leading.push_back(Comment{"hello", false});
+	  asvJSONValue b(std::move(*a));
+	  ASSERT(b.comments && b.comments->leading.size() == 1 && b.comments->leading[0].text == "hello");
+	  ASSERT(a->comments == nullptr); }
+	// (7) moved-from husk is reusable via move-assign
+	{ auto a = asvJSONValue::makeInt(1);
+	  asvJSONValue b(std::move(*a));
+	  b = std::move(*a);
+	  ASSERT(b.type == asvJSONValue::NULL_VAL);
+	  auto c = asvJSONValue::makeInt(42);
+	  b = std::move(*c);
+	  ASSERT(b.type == asvJSONValue::INT && b.num == 42); }
+	// (8) self-move-assign is a no-op (this != &other guard)
+	{ auto a = asvJSONValue::makeString("keep");
+	  asvJSONValue* p = a.get();
+	  *p = std::move(*p);
+	  ASSERT(p->type == asvJSONValue::STRING && p->str_data == "keep"); }
+}
+
 TEST(testGetConstOverloads) {
 	asvJSON json;
 	json.parse(std::string("{\"x\": \"hello\"}"));
@@ -49442,6 +49517,7 @@ int main() {
 	RUN(testDocumentMutationMatrix);
 	RUN(testApplyPatchOpsMatrix);
 	RUN(testFactoryFieldMatrix);
+	RUN(testValueMoveSemantics);
 	
 	std::cout << "\n--- GetConst Overloads ---\n";
 	RUN(testGetConstOverloads);
