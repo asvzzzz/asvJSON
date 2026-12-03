@@ -1206,6 +1206,118 @@ TEST(testSerializeRoundTripMatrix) {
 	}
 }
 
+TEST(testOperatorEqualMatrix) {
+	// asvJSONValue::operator== (core.hpp) is the identity backbone of diff() and
+	// the public value-equality relation, DISTINCT from the free valuesEqual().
+	// It is strict-typed (INT 2 != DOUBLE 2.0), order-INsensitive on objects,
+	// positional on arrays, treats raw_number + yaml_set as identity-bearing but
+	// is_float32 as NOT, and uses raw IEEE double comparison. None of the special
+	// types, the IEEE edges, or the order rules were pinned through operator==.
+	using T = asvJSONValue::Type;
+	// strict typing
+	ASSERT(!(*asvJSONValue::makeInt(2) == *asvJSONValue::makeDouble(2.0)));
+	ASSERT(!(*asvJSONValue::makeInt(1) == *asvJSONValue::makeBool(true)));
+	ASSERT(!(*asvJSONValue::makeStringView("5") == *asvJSONValue::makeInt(5)));
+	ASSERT(!(*asvJSONValue::makeInt(0) == *asvJSONValue::makeNull()));
+	ASSERT(*asvJSONValue::makeNull() == *asvJSONValue::makeNull());
+
+	// DOUBLE IEEE semantics (raw dbl != dbl): +0 == -0, NaN != NaN
+	ASSERT(*asvJSONValue::makeDouble(0.0) == *asvJSONValue::makeDouble(-0.0));
+	ASSERT(!(*asvJSONValue::makeDouble(std::nan("")) == *asvJSONValue::makeDouble(std::nan(""))));
+
+	// STRING raw_number is identity-bearing
+	{
+		auto a = asvJSONValue::makeStringView("18446744073709551615");
+		auto b = asvJSONValue::makeStringView("18446744073709551615");
+		b->raw_number = true;
+		ASSERT(!(*a == *b));  // flag differs
+		auto c = asvJSONValue::makeStringView("18446744073709551615");
+		c->raw_number = true;
+		ASSERT(*b == *c);  // both raw
+	}
+	// is_float32 is NOT identity-bearing
+	{
+		auto a = asvJSONValue::makeDouble(0.5);
+		auto b = asvJSONValue::makeDouble(0.5);
+		b->is_float32 = true;
+		ASSERT(*a == *b);
+	}
+
+	// DATETIME: all three fields
+	ASSERT(*asvJSONValue::makeDateTime(100, 5, 60) == *asvJSONValue::makeDateTime(100, 5, 60));
+	ASSERT(!(*asvJSONValue::makeDateTime(100, 5, 60) == *asvJSONValue::makeDateTime(100, 6, 60)));
+	ASSERT(!(*asvJSONValue::makeDateTime(100, 5, 60) == *asvJSONValue::makeDateTime(100, 5, 61)));
+	ASSERT(!(*asvJSONValue::makeDateTime(100, 5, 60) == *asvJSONValue::makeDateTime(101, 5, 60)));
+
+	// BINARY
+	{
+		uint8_t x[] = {1, 2, 3}, y[] = {1, 2, 3}, z[] = {1, 2, 4};
+		ASSERT(*asvJSONValue::makeBinary(x, 3) == *asvJSONValue::makeBinary(y, 3));
+		ASSERT(!(*asvJSONValue::makeBinary(x, 3) == *asvJSONValue::makeBinary(z, 3)));
+	}
+	// OBJECTID / REGEX / TIMESTAMP
+	ASSERT(*asvJSONValue::makeObjectId(std::string(12, 'A')) == *asvJSONValue::makeObjectId(std::string(12, 'A')));
+	ASSERT(!(*asvJSONValue::makeObjectId(std::string(12, 'A')) == *asvJSONValue::makeObjectId(std::string(12, 'B'))));
+	ASSERT(*asvJSONValue::makeRegex("a", "i") == *asvJSONValue::makeRegex("a", "i"));
+	ASSERT(!(*asvJSONValue::makeRegex("a", "i") == *asvJSONValue::makeRegex("a", "x")));
+	ASSERT(*asvJSONValue::makeTimestamp(7) == *asvJSONValue::makeTimestamp(7));
+	ASSERT(!(*asvJSONValue::makeTimestamp(7) == *asvJSONValue::makeTimestamp(8)));
+	// EXTENSION: ext_type AND payload
+	{
+		uint8_t p[] = {9};
+		ASSERT(*asvJSONValue::makeExtension(1, p, 1) == *asvJSONValue::makeExtension(1, p, 1));
+		ASSERT(!(*asvJSONValue::makeExtension(1, p, 1) == *asvJSONValue::makeExtension(2, p, 1)));
+	}
+	// CUSTOM_TAG: name + presence + nested value
+	{
+		auto mk = [](const char* name, std::unique_ptr<asvJSONValue> val) {
+			auto ct = std::make_unique<asvJSONValue>();
+			ct->type = T::CUSTOM_TAG;
+			ct->str_data = name;
+			ct->custom_value = std::move(val);
+			return ct;
+		};
+		ASSERT(*mk("t", asvJSONValue::makeInt(1)) == *mk("t", asvJSONValue::makeInt(1)));
+		ASSERT(!(*mk("t", asvJSONValue::makeInt(1)) == *mk("u", asvJSONValue::makeInt(1))));
+		ASSERT(!(*mk("t", asvJSONValue::makeInt(1)) == *mk("t", asvJSONValue::makeInt(2))));
+		ASSERT(!(*mk("t", asvJSONValue::makeInt(1)) == *mk("t", nullptr)));
+	}
+	// OBJECT: yaml_set flag + order-insensitivity
+	{
+		auto a = asvJSONValue::makeObject();
+		a->obj->emplace("x", asvJSONValue::makeInt(1));
+		auto b = asvJSONValue::makeObject();
+		b->obj->emplace("x", asvJSONValue::makeInt(1));
+		b->yaml_set = true;
+		ASSERT(!(*a == *b));  // set vs map
+	}
+	{
+		auto a = asvJSONValue::makeObject();
+		a->obj->emplace("a", asvJSONValue::makeInt(1));
+		a->obj->emplace("b", asvJSONValue::makeInt(2));
+		auto b = asvJSONValue::makeObject();
+		b->obj->emplace("b", asvJSONValue::makeInt(2));
+		b->obj->emplace("a", asvJSONValue::makeInt(1));
+		ASSERT(*a == *b);  // order-insensitive
+	}
+	// ARRAY positional
+	{
+		auto a = asvJSONValue::makeArray();
+		a->push(asvJSONValue::makeInt(1));
+		a->push(asvJSONValue::makeInt(2));
+		auto b = asvJSONValue::makeArray();
+		b->push(asvJSONValue::makeInt(2));
+		b->push(asvJSONValue::makeInt(1));
+		ASSERT(!(*a == *b));
+	}
+	// operator!= is the negation
+	{
+		auto a = asvJSONValue::makeInt(1), b = asvJSONValue::makeInt(1), c = asvJSONValue::makeInt(2);
+		ASSERT(!(*a != *b));
+		ASSERT(*a != *c);
+	}
+}
+
 TEST(testWriteReadFile) {
 	asvJSON json;
 	json.putString("name", "Test");
@@ -48288,6 +48400,7 @@ int main() {
 	RUN(testFormatDoubleDotZero);
 	RUN(testDoubleFormatterDifferential);
 	RUN(testSerializeRoundTripMatrix);
+	RUN(testOperatorEqualMatrix);
 	
 	std::cout << "\n--- File Tests ---\n";
 	RUN(testWriteReadFile);
