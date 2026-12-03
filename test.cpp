@@ -2944,6 +2944,116 @@ TEST(testValueAccessorMatrix) {
 	ASSERT(nObj->get(0) == nullptr);
 }
 
+TEST(testDocumentMutationMatrix) {
+	// The asvJSON document mutation surface is the counterpart of the raw-node
+	// (testRawNodeMutationMatrix) and value-accessor (testValueAccessorMatrix)
+	// matrices. Wave 60 (testPutFamilyGrowthCaps) and sw51 swept caps/crashes but
+	// never a clean per-type round-trip table. Pin: each putX writes a value at a
+	// key and the matching getX reads it back with the right type/value;
+	// getInt/getBool/getString return the safe default on a wrong type, but
+	// getDouble WIDENS an INT to double (documented asymmetry vs the value-level
+	// getDouble, which returns 0 for INT); getBinary returns the payload for
+	// BINARY/EXTENSION/OBJECTID(12B); remove(key) erases an OBJECT member and a
+	// missing key is a no-op; arrayAddX(n) appends to the root array and
+	// arrayAddX(key,n) creates an array under a key (a non-object root is NOT
+	// replaced - nullptr); optX return the default for a missing/wrong-type key
+	// (optDouble widens INT); getKeys() is insertion order; hasKey is
+	// OBJECT-member-only.
+	// (a) putX -> getX round-trip per type
+	{
+		asvJSON j;
+		j.putString("s", "hi");
+		j.putInt("i", 42);
+		j.putDouble("d", 3.5);
+		j.putBool("b", true);
+		j.putNull("n");
+		j.putDateTime("dt", 1000, 250);
+		std::vector<uint8_t> pay{1,2,3,4};
+		j.putBinary("bin", pay.data(), pay.size());
+		std::string oid(12, '\x0a');
+		j.putObjectId("oid", oid);
+		j.putTimestamp("ts", 777);
+		j.putRegex("re", "a.c", "i");
+		j.putExtension("ext", 7, pay.data(), pay.size());
+		ASSERT(std::string(j.getString("s")) == "hi");
+		ASSERT(j.getInt("i") == 42);
+		ASSERT(j.getDouble("d") == 3.5);
+		ASSERT(j.getBool("b") == true);
+		ASSERT(j.isNull("n") == true);
+		ASSERT(j.getDateTime("dt") == 1000);
+		ASSERT(j.getBinary("bin") == pay);
+		ASSERT(j.getObjectId("oid") == std::string_view(oid));
+		ASSERT(j.getTimestamp("ts") == 777);
+		ASSERT(j.getRegexPattern("re") == "a.c");
+		ASSERT(j.getRegexOptions("re") == "i");
+		ASSERT(j.getBinary("ext") == pay);
+		ASSERT(j.getBinary("oid").size() == 12);
+	}
+	// (b) wrong-type safe defaults + getDouble INT widening
+	{
+		asvJSON j;
+		j.putInt("i", 5);
+		j.putString("s", "x");
+		ASSERT(j.getInt("s") == 0);
+		ASSERT(j.getBool("i") == false);
+		ASSERT(std::string(j.getString("i")) == "");
+		ASSERT(j.getDouble("i") == 5.0);   // documented asymmetry vs value-level getDouble
+		ASSERT(j.getInt("missing") == 0);
+		ASSERT(j.getBinary("i").empty());
+	}
+	// (c) remove: erases an OBJECT member; missing key is a no-op
+	{
+		asvJSON j;
+		j.putInt("a", 1); j.putInt("b", 2);
+		j.remove("a");
+		ASSERT(!j.hasKey("a") && j.hasKey("b"));
+		ASSERT(j.getInt("a") == 0);
+		j.remove("nope");   // no-op, must not crash or drop b
+		ASSERT(j.hasKey("b") && j.getInt("b") == 2);
+	}
+	// (d) arrayAddX on the root array
+	{
+		asvJSON j;
+		ASSERT(j.arrayAddInt(10) != nullptr);
+		ASSERT(j.arrayAddInt(20) != nullptr);
+		ASSERT(j.arrayAddString("x", 1) != nullptr);
+		ASSERT(j.getRootArray() != nullptr && j.getRootArray()->size() == 3);
+		ASSERT(j.getArray("k") == nullptr);
+	}
+	// (e) arrayAddX(key, n) creates an array under a key; non-object root refused
+	{
+		asvJSON j;
+		ASSERT(j.arrayAddInt("xs", 1) != nullptr);
+		ASSERT(j.arrayAddInt("xs", 2) != nullptr);
+		ASSERT(j.getArray("xs") != nullptr && j.getArray("xs")->size() == 2);
+		asvJSON a;
+		a.arrayAddInt(1);   // root is now an ARRAY
+		ASSERT(a.arrayAddInt("k", 5) == nullptr);   // existing root NOT replaced
+		ASSERT(a.getRootArray() != nullptr && a.getRootArray()->size() == 1);
+	}
+	// (f) optX defaults + optDouble widening
+	{
+		asvJSON j;
+		j.putInt("i", 7);
+		ASSERT(j.optString("i", "D") == "D");
+		ASSERT(j.optString("s", "D") == "D");
+		ASSERT(j.optInt("i", -1) == 7);
+		ASSERT(j.optInt("s", -1) == -1);
+		ASSERT(j.optDouble("i", 0.0) == 7.0);
+		ASSERT(j.optBool("i", true) == true);
+	}
+	// (g) getKeys insertion order + hasKey OBJECT-only
+	{
+		asvJSON j;
+		j.putInt("z", 1); j.putInt("a", 2); j.putInt("m", 3);
+		auto keys = j.getKeys();
+		ASSERT(keys.size() == 3 && keys[0] == "z" && keys[1] == "a" && keys[2] == "m");
+		ASSERT(j.hasKey("a") == true && j.hasKey("nope") == false);
+		asvJSON a; a.arrayAddInt(1);
+		ASSERT(a.hasKey("x") == false);
+	}
+}
+
 TEST(testGetConstOverloads) {
 	asvJSON json;
 	json.parse(std::string("{\"x\": \"hello\"}"));
@@ -49181,6 +49291,7 @@ int main() {
 	RUN(testGetNestedPathMatrix);
 	RUN(testRawNodeMutationMatrix);
 	RUN(testValueAccessorMatrix);
+	RUN(testDocumentMutationMatrix);
 	
 	std::cout << "\n--- GetConst Overloads ---\n";
 	RUN(testGetConstOverloads);
