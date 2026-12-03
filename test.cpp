@@ -3277,6 +3277,60 @@ TEST(testValueMoveSemantics) {
 	  ASSERT(p->type == asvJSONValue::STRING && p->str_data == "keep"); }
 }
 
+TEST(testDeepTreeIterativeTeardown) {
+	// destroy() (core.hpp) pumps every child into a work stack so each asvJSONValue
+	// dies with EMPTY containers - a recursive destructor overflows the 1 MB stack
+	// on a programmatically deep chain (parsers cap at MAX_NESTING_DEPTH, raw tree
+	// building does not). That property was asserted in prose across many waves but
+	// never pinned. 200k levels is far past the stack-overflow threshold, so a
+	// regression to recursive teardown crashes (0xC00000FD) instead of passing.
+	// (1) ARRAY chain
+	{ auto leaf = asvJSONValue::makeInt(7);
+	  for (int i = 0; i < 200000; ++i) { auto a = asvJSONValue::makeArray(); a->arr->push_back(std::move(leaf)); leaf = std::move(a); }
+	  ASSERT(leaf->type == asvJSONValue::ARRAY);
+	  leaf.reset(); }  // must complete, not overflow
+	// (2) OBJECT chain
+	{ auto leaf = asvJSONValue::makeInt(9);
+	  for (int i = 0; i < 200000; ++i) { auto o = asvJSONValue::makeObject(); o->obj->emplace("k", std::move(leaf)); leaf = std::move(o); }
+	  ASSERT(leaf->type == asvJSONValue::OBJECT);
+	  leaf.reset(); }
+	// (3) CUSTOM_TAG custom_value chain (the raw-API chain that bypasses every parser cap)
+	{ auto leaf = asvJSONValue::makeInt(3);
+	  for (int i = 0; i < 200000; ++i) { auto c = asvJSONValue::makeObject(); c->type = asvJSONValue::CUSTOM_TAG; c->custom_value = std::move(leaf); leaf = std::move(c); }
+	  ASSERT(leaf->type == asvJSONValue::CUSTOM_TAG);
+	  leaf.reset(); }
+	// (4) MIXED array/object/custom spine
+	{ auto leaf = asvJSONValue::makeInt(1);
+	  for (int i = 0; i < 200000; ++i) {
+	    switch (i % 3) {
+	      case 0: { auto a = asvJSONValue::makeArray(); a->arr->push_back(std::move(leaf)); leaf = std::move(a); break; }
+	      case 1: { auto o = asvJSONValue::makeObject(); o->obj->emplace("k", std::move(leaf)); leaf = std::move(o); break; }
+	      default: { auto c = asvJSONValue::makeObject(); c->type = asvJSONValue::CUSTOM_TAG; c->custom_value = std::move(leaf); leaf = std::move(c); break; } } }
+	  leaf.reset(); }
+	// (5) WIDE + deep: each level carries 3 sibling leaves off the spine (the work
+	//     stack must drain siblings too, not just the spine)
+	{ auto spine = asvJSONValue::makeInt(0);
+	  for (int i = 0; i < 200000; ++i) { auto a = asvJSONValue::makeArray();
+	    a->arr->push_back(std::move(spine)); a->arr->push_back(asvJSONValue::makeInt(1));
+	    a->arr->push_back(asvJSONValue::makeInt(2)); a->arr->push_back(asvJSONValue::makeInt(3));
+	    spine = std::move(a); }
+	  spine.reset(); }
+	// (6) through the DOCUMENT: setRoot a deep tree, then clear()
+	{ asvJSON j;
+	  auto leaf = asvJSONValue::makeInt(0);
+	  for (int i = 0; i < 200000; ++i) { auto a = asvJSONValue::makeArray(); a->arr->push_back(std::move(leaf)); leaf = std::move(a); }
+	  j.setRoot(std::move(leaf));
+	  ASSERT(j.getRoot() != nullptr);
+	  j.clear();
+	  ASSERT(j.getRoot() == nullptr); }
+	// (7) a moved-from husk (NULL_VAL) destroys cleanly
+	{ auto leaf = asvJSONValue::makeInt(0);
+	  for (int i = 0; i < 1000; ++i) { auto a = asvJSONValue::makeArray(); a->arr->push_back(std::move(leaf)); leaf = std::move(a); }
+	  asvJSONValue b(std::move(*leaf));
+	  leaf.reset();
+	  ASSERT(b.type == asvJSONValue::ARRAY); }
+}
+
 TEST(testGetConstOverloads) {
 	asvJSON json;
 	json.parse(std::string("{\"x\": \"hello\"}"));
@@ -49518,6 +49572,7 @@ int main() {
 	RUN(testApplyPatchOpsMatrix);
 	RUN(testFactoryFieldMatrix);
 	RUN(testValueMoveSemantics);
+	RUN(testDeepTreeIterativeTeardown);
 	
 	std::cout << "\n--- GetConst Overloads ---\n";
 	RUN(testGetConstOverloads);
