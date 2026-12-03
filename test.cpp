@@ -3480,6 +3480,84 @@ TEST(testDiffOrderInsensitiveConsistency) {
 	}
 }
 
+TEST(testValuesEqualAgreesWithOperatorEqual) {
+	// Two independent equality implementations: operator== (used by diff) and the free
+	// valuesEqual (used by applyPatch "test"). They must AGREE on every parser-
+	// representable tree, otherwise a patch "test" op could pass while diff() reports
+	// the same pair as changed (or vice versa). The only intended divergence is the
+	// DEPTH CAP: valuesEqual is recursive and returns false past MAX_NESTING_DEPTH
+	// (conservative), operator== is iterative and has no cap.
+	std::vector<std::unique_ptr<asvJSONValue>> a, b;
+	auto pair = [&](std::unique_ptr<asvJSONValue> x, std::unique_ptr<asvJSONValue> y) {
+	  a.push_back(std::move(x)); b.push_back(std::move(y));
+	};
+	// equal pairs
+	pair(asvJSONValue::makeNull(), asvJSONValue::makeNull());
+	pair(asvJSONValue::makeInt(7), asvJSONValue::makeInt(7));
+	pair(asvJSONValue::makeDouble(1.5), asvJSONValue::makeDouble(1.5));
+	pair(asvJSONValue::makeString("hi"), asvJSONValue::makeString("hi"));
+	{ auto x = asvJSONValue::makeString("5"); x->raw_number = true;
+	  auto y = asvJSONValue::makeString("5"); y->raw_number = true; pair(std::move(x), std::move(y)); }
+	{ auto x = asvJSONValue::makeObject(); x->obj->emplace("a", asvJSONValue::makeInt(1)); x->obj->emplace("b", asvJSONValue::makeInt(2));
+	  auto y = asvJSONValue::makeObject(); y->obj->emplace("b", asvJSONValue::makeInt(2)); y->obj->emplace("a", asvJSONValue::makeInt(1));
+	  pair(std::move(x), std::move(y)); }  // order swap, equal
+	{ auto x = asvJSONValue::makeArray(); x->arr->push_back(asvJSONValue::makeInt(1)); x->arr->push_back(nullptr);
+	  auto y = asvJSONValue::makeArray(); y->arr->push_back(asvJSONValue::makeInt(1)); y->arr->push_back(nullptr);
+	  pair(std::move(x), std::move(y)); }  // null element both
+	{ auto x = asvJSONValue::makeObject(); x->obj->emplace("k", nullptr);
+	  auto y = asvJSONValue::makeObject(); y->obj->emplace("k", nullptr);
+	  pair(std::move(x), std::move(y)); }  // null member both
+	{ auto x = asvJSONValue::makeObject(); x->yaml_set = true; x->obj->emplace("s", asvJSONValue::makeNull());
+	  auto y = asvJSONValue::makeObject(); y->yaml_set = true; y->obj->emplace("s", asvJSONValue::makeNull());
+	  pair(std::move(x), std::move(y)); }  // both sets
+	{ auto x = asvJSONValue::makeObject(); x->type = asvJSONValue::CUSTOM_TAG; x->str_data = "t"; x->custom_value = asvJSONValue::makeInt(3);
+	  auto y = asvJSONValue::makeObject(); y->type = asvJSONValue::CUSTOM_TAG; y->str_data = "t"; y->custom_value = asvJSONValue::makeInt(3);
+	  pair(std::move(x), std::move(y)); }
+	{ uint8_t bb[] = {1,2,3}; auto x = asvJSONValue::makeBinary(bb,3); auto y = asvJSONValue::makeBinary(bb,3); pair(std::move(x), std::move(y)); }
+	// unequal pairs (every axis)
+	pair(asvJSONValue::makeInt(1), asvJSONValue::makeDouble(1.0));   // strict typing
+	pair(asvJSONValue::makeInt(1), asvJSONValue::makeInt(2));
+	{ auto x = asvJSONValue::makeString("5"); x->raw_number = true; pair(std::move(x), asvJSONValue::makeString("5")); }  // raw vs plain
+	{ auto x = asvJSONValue::makeObject(); x->yaml_set = true; x->obj->emplace("s", asvJSONValue::makeNull());
+	  auto y = asvJSONValue::makeObject(); y->obj->emplace("s", asvJSONValue::makeNull());
+	  pair(std::move(x), std::move(y)); }  // set vs plain map
+	{ auto x = asvJSONValue::makeArray(); x->arr->push_back(asvJSONValue::makeInt(1)); x->arr->push_back(nullptr);
+	  auto y = asvJSONValue::makeArray(); y->arr->push_back(asvJSONValue::makeInt(1)); y->arr->push_back(asvJSONValue::makeInt(2));
+	  pair(std::move(x), std::move(y)); }  // null element vs value
+	{ auto x = asvJSONValue::makeObject(); x->obj->emplace("k", nullptr);
+	  auto y = asvJSONValue::makeObject(); y->obj->emplace("k", asvJSONValue::makeInt(1));
+	  pair(std::move(x), std::move(y)); }  // null member vs value
+	{ auto x = asvJSONValue::makeObject(); x->obj->emplace("a", asvJSONValue::makeInt(1));
+	  auto y = asvJSONValue::makeObject(); y->obj->emplace("a", asvJSONValue::makeInt(1)); y->obj->emplace("b", asvJSONValue::makeInt(2));
+	  pair(std::move(x), std::move(y)); }  // subset
+	{ auto x = asvJSONValue::makeArray(); x->arr->push_back(asvJSONValue::makeInt(1));
+	  auto y = asvJSONValue::makeArray(); y->arr->push_back(asvJSONValue::makeInt(2));
+	  pair(std::move(x), std::move(y)); }  // positional
+	{ auto x = asvJSONValue::makeObject(); x->type = asvJSONValue::CUSTOM_TAG; x->str_data = "t"; x->custom_value = asvJSONValue::makeInt(3);
+	  auto y = asvJSONValue::makeObject(); y->type = asvJSONValue::CUSTOM_TAG; y->str_data = "t"; y->custom_value = nullptr;
+	  pair(std::move(x), std::move(y)); }  // tag value presence
+	{ auto x = asvJSONValue::makeDouble(std::nan("")); auto y = asvJSONValue::makeDouble(std::nan("")); pair(std::move(x), std::move(y)); }  // NaN != NaN
+	size_t n = a.size();
+	for (size_t i = 0; i < n; ++i)
+	  ASSERT((*a[i] == *b[i]) == asvJSONInternal::valuesEqual(a[i].get(), b[i].get()));
+	// documented depth divergence: valuesEqual caps at MAX_NESTING_DEPTH, operator== does not
+	auto chain = [](int levels) {
+	  std::unique_ptr<asvJSONValue> node = asvJSONValue::makeInt(1);
+	  for (int i = 0; i < levels; ++i) {
+	    auto arr = asvJSONValue::makeArray();
+	    arr->arr->push_back(std::move(node));
+	    node = std::move(arr);
+	  }
+	  return node;
+	};
+	{ auto x = chain(48), y = chain(48);
+	  ASSERT(*x == *y);
+	  ASSERT(asvJSONInternal::valuesEqual(x.get(), y.get())); }
+	{ auto x = chain(60), y = chain(60);
+	  ASSERT(*x == *y);  // iterative, no cap
+	  ASSERT(!asvJSONInternal::valuesEqual(x.get(), y.get())); }  // documented depth cap
+}
+
 TEST(testGetConstOverloads) {
 	asvJSON json;
 	json.parse(std::string("{\"x\": \"hello\"}"));
@@ -49724,6 +49802,7 @@ int main() {
 	RUN(testDeepTreeIterativeTeardown);
 	RUN(testOperatorEqualEquivalence);
 	RUN(testDiffOrderInsensitiveConsistency);
+	RUN(testValuesEqualAgreesWithOperatorEqual);
 	
 	std::cout << "\n--- GetConst Overloads ---\n";
 	RUN(testGetConstOverloads);
