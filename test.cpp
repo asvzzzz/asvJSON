@@ -1520,6 +1520,83 @@ TEST(testPointerTransportMatrix) {
 	}
 }
 
+TEST(testDiffPerTypeMatrix) {
+	// diff() emits an RFC 6902 patch; applyPatch must reproduce the target. Wave 90
+	// pinned special-type transport through the patch TEXT; sw42 fuzzed random
+	// pairs. Neither walked a clean per-type table: for each node type exercise
+	// ADD (key only in target), REMOVE (key only in source), REPLACE (same type,
+	// different value) and TYPE-SWAP, verify applyPatch(source, diff) == target,
+	// and that the patch re-serializes and re-parses (it is a public RFC 6902 doc).
+	using T = asvJSONValue::Type;
+	auto wrap = [](std::unique_ptr<asvJSONValue> v) {
+		auto o = asvJSONValue::makeObject();
+		o->obj->emplace("k", std::move(v));
+		return o;
+	};
+	auto roundtrip = [](std::unique_ptr<asvJSONValue> srcV, std::unique_ptr<asvJSONValue> tgtV) {
+		asvJSON src, tgt;
+		src.setRoot(std::move(srcV));
+		tgt.setRoot(std::move(tgtV));
+		asvJSON patch = src.diff(tgt);
+		asvJSON reparsed;
+		ASSERT(reparsed.parse(patch.serialize()));  // public RFC 6902 doc
+		asvJSON applied = src;
+		ASSERT(applied.applyPatch(patch));
+		if (applied.getRoot() && tgt.getRoot()) ASSERT(*applied.getRoot() == *tgt.getRoot());
+	};
+	// ADD: key only in target, one per type.
+	roundtrip(asvJSONValue::makeObject(), wrap(asvJSONValue::makeNull()));
+	roundtrip(asvJSONValue::makeObject(), wrap(asvJSONValue::makeBool(true)));
+	roundtrip(asvJSONValue::makeObject(), wrap(asvJSONValue::makeInt(42)));
+	roundtrip(asvJSONValue::makeObject(), wrap(asvJSONValue::makeDouble(3.5)));
+	roundtrip(asvJSONValue::makeObject(), wrap(asvJSONValue::makeString("hi", 2)));
+	roundtrip(asvJSONValue::makeObject(), wrap(asvJSONValue::makeDateTime(1700000000, 123, 300)));
+	{
+		uint8_t bin[] = {0xDE, 0x00, 0xBE};
+		roundtrip(asvJSONValue::makeObject(), wrap(asvJSONValue::makeBinary(bin, 3)));
+	}
+	roundtrip(asvJSONValue::makeObject(), wrap(asvJSONValue::makeObjectId(std::string(12, '\x0A'))));
+	roundtrip(asvJSONValue::makeObject(), wrap(asvJSONValue::makeRegex("pat", "i")));
+	roundtrip(asvJSONValue::makeObject(), wrap(asvJSONValue::makeTimestamp(1234567890)));
+	{
+		uint8_t p[] = {1, 2, 3};
+		roundtrip(asvJSONValue::makeObject(), wrap(asvJSONValue::makeExtension(7, p, 3)));
+	}
+	{
+		auto ct = std::make_unique<asvJSONValue>();
+		ct->type = T::CUSTOM_TAG; ct->str_data = "mytag"; ct->custom_value = asvJSONValue::makeInt(42);
+		roundtrip(asvJSONValue::makeObject(), wrap(std::move(ct)));
+	}
+	{
+		auto o = asvJSONValue::makeObject(); o->obj->emplace("a", asvJSONValue::makeInt(1));
+		roundtrip(asvJSONValue::makeObject(), wrap(std::move(o)));
+	}
+	{
+		auto a = asvJSONValue::makeArray(); a->push(asvJSONValue::makeInt(1));
+		roundtrip(asvJSONValue::makeObject(), wrap(std::move(a)));
+	}
+	// REMOVE: key only in source.
+	roundtrip(wrap(asvJSONValue::makeInt(42)), asvJSONValue::makeObject());
+	roundtrip(wrap(asvJSONValue::makeDateTime(1700000000, 123, 300)), asvJSONValue::makeObject());
+	// REPLACE: same type, different value.
+	roundtrip(wrap(asvJSONValue::makeInt(1)), wrap(asvJSONValue::makeInt(2)));
+	roundtrip(wrap(asvJSONValue::makeString("a", 1)), wrap(asvJSONValue::makeString("b", 1)));
+	roundtrip(wrap(asvJSONValue::makeDateTime(100, 0, 0)), wrap(asvJSONValue::makeDateTime(200, 50, 60)));
+	{
+		uint8_t b1[] = {1}, b2[] = {2};
+		roundtrip(wrap(asvJSONValue::makeBinary(b1, 1)), wrap(asvJSONValue::makeBinary(b2, 1)));
+	}
+	// TYPE-SWAP: same key, different type.
+	roundtrip(wrap(asvJSONValue::makeInt(5)), wrap(asvJSONValue::makeString("5", 1)));
+	roundtrip(wrap(asvJSONValue::makeBool(true)), wrap(asvJSONValue::makeNull()));
+	roundtrip(wrap(asvJSONValue::makeDateTime(100, 0, 0)), wrap(asvJSONValue::makeInt(100)));
+	// identity flags drive the diff (operator== sees raw_number, so INT -> raw STRING is a replace).
+	{
+		auto s = asvJSONValue::makeString("18446744073709551615", 20); s->raw_number = true;
+		roundtrip(wrap(asvJSONValue::makeInt(1)), wrap(std::move(s)));
+	}
+}
+
 TEST(testWriteReadFile) {
 	asvJSON json;
 	json.putString("name", "Test");
@@ -48605,6 +48682,7 @@ int main() {
 	RUN(testOperatorEqualMatrix);
 	RUN(testCloneValueFieldMatrix);
 	RUN(testPointerTransportMatrix);
+	RUN(testDiffPerTypeMatrix);
 	
 	std::cout << "\n--- File Tests ---\n";
 	RUN(testWriteReadFile);
