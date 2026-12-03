@@ -1065,12 +1065,15 @@ inline void xmlParseChildrenSegments(std::string_view s, size_t& pos,
 }
 
 // Parse a complete XML element: <name attrs...>content</name> or <name attrs.../>
-inline std::unique_ptr<asvJSONValue> xmlParseElement(std::string_view s, size_t& pos, std::string& elemName, int depth, const XmlNsScope& inheritedNs, bool collapseSameNamed) {
-	// The document parser wraps the result in a root object, so the element
-	// depth budget is two less than parse()'s limit (one for the element itself,
-	// one for the wrapper). depth >= MAX_NESTING_DEPTH - 1 allows exactly
-	// MAX_NESTING_DEPTH container levels total (N elements + wrapper = 48).
-	if (depth >= static_cast<int>(asvJSONValue::MAX_NESTING_DEPTH) - 1) throw asvJSONError("XML nesting too deep");
+inline std::unique_ptr<asvJSONValue> xmlParseElementImpl(std::string_view s, size_t& pos, std::string& elemName, int depth, const XmlNsScope& inheritedNs, bool collapseSameNamed) {
+	// Stack fuse only: the document parser wraps the result in a root object, so
+	// an element at `depth` is container level depth+2 (wrapper + element). The
+	// real container cap is enforced by xmlParseElement after the node's type is
+	// known (a SCALAR element adds no container and stays legal one level deeper
+	// than a container element - the wave-47 "scalars at any depth" rule). This
+	// fuse stops runaway recursion at depth == MAX (a scalar there would already
+	// sit inside MAX container elements = MAX+1 levels, past the contract).
+	if (depth >= static_cast<int>(asvJSONValue::MAX_NESTING_DEPTH)) throw asvJSONError("XML nesting too deep");
 	// Namespace declarations are element-scoped: this element links a new scope
 	// onto the inherited chain (empty unless it declares prefixes) and hands
 	// that link to its children. Deeper elements never leak a binding back out,
@@ -1539,6 +1542,23 @@ inline std::unique_ptr<asvJSONValue> xmlParseElement(std::string_view s, size_t&
 	}
 
 	return obj;
+}
+
+// Public element parser: runs the impl, then enforces the container-depth cap
+// against the node's ACTUAL type. The document parser wraps the result in a
+// root object, so an element at `depth` is container level depth+2; a container
+// element is legal only while depth+2 <= MAX_NESTING_DEPTH (depth <= MAX-2), so
+// a container at depth >= MAX-1 is rejected. A SCALAR element adds no container
+// and stays legal one level deeper (the wave-47 "scalars render at any depth"
+// rule) - which is exactly what the old entry-only guard got wrong: it rejected
+// the scalar leaf of a legal 48-container chain. The entry fuse in the impl
+// still bounds the recursion itself.
+inline std::unique_ptr<asvJSONValue> xmlParseElement(std::string_view s, size_t& pos, std::string& elemName, int depth, const XmlNsScope& inheritedNs, bool collapseSameNamed) {
+	auto val = xmlParseElementImpl(s, pos, elemName, depth, inheritedNs, collapseSameNamed);
+	if (val && (val->type == asvJSONValue::OBJECT || val->type == asvJSONValue::ARRAY) &&
+	    depth >= static_cast<int>(asvJSONValue::MAX_NESTING_DEPTH) - 1)
+		throw asvJSONError("XML nesting too deep");
+	return val;
 }
 
 // Parse an XML document into a root object. Throws asvJSONError on failure.

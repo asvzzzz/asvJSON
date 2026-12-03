@@ -3549,11 +3549,15 @@ struct Reader {
   std::unique_ptr<asvJSONValue> materialize(const TypeRef& t,
                                             const std::vector<Tok>& init,
                                             bool hasInit, int depth) {
-    // depth starts at 0 for root scalar; each container increments by 1.
-    // checkNestingDepth uses depth starting at 1 (parse() increments first),
-    // so depth >= MAX means we're about to create the (MAX+1)-th container —
-    // reject. Allows exactly MAX containers (depth 0..MAX-1).
-    if (depth >= static_cast<int>(asvJSONValue::MAX_NESTING_DEPTH))
+    // Stack fuse only. The real container cap is enforced at the container-
+    // creating branches below (Struct/Array/Map/enum-variant-list), NOT here:
+    // a SCALAR leaf sits one level below the deepest legal container (the
+    // wave-47 "scalars render at any depth" rule), and the old entry guard
+    // rejected it - a legal 48-container chain threw "cpp: nesting too deep"
+    // when its innermost field was a scalar (axis 35). The type parser already
+    // caps type nesting at MAX, so this fuse never fires for legal input; it
+    // only bounds any future runaway recursion.
+    if (depth > static_cast<int>(asvJSONValue::MAX_NESTING_DEPTH))
       throw asvJSONError("cpp: nesting too deep");
     TypeRef rt = t;
     resolve(rt);
@@ -3564,6 +3568,10 @@ struct Reader {
     bool onlyEmptyGroup = groups.size() == 1 && groups[0].empty();
 
     if (rt.kind == TypeRef::Struct) {
+      // A struct creates one OBJECT container: cap it at the creation site so a
+      // 48-container chain is legal and the 49th is the named error.
+      if (depth >= static_cast<int>(asvJSONValue::MAX_NESTING_DEPTH))
+        throw asvJSONError("cpp: nesting too deep");
       auto o = asvJSONValue::makeObject();
       if (!o || !o->obj) throw asvJSONError("cpp: out of memory");
       const StructDef* sd = findStruct(rt.name);
@@ -3617,6 +3625,9 @@ struct Reader {
       // a standalone `enum E { A, B };` becomes {"E":["A","B"]}.
       const EnumDef* ed = findEnum(rt.name);
       if (ed && !ed->members.empty()) {
+        // The variant list is an ARRAY container - cap it at the creation site.
+        if (depth >= static_cast<int>(asvJSONValue::MAX_NESTING_DEPTH))
+          throw asvJSONError("cpp: nesting too deep");
         auto a = asvJSONValue::makeArray();
         if (!a || !a->arr) throw asvJSONError("cpp: out of memory");
         for (size_t i = 0; i < ed->members.size(); i++)
@@ -3627,6 +3638,9 @@ struct Reader {
     }
 
     if (rt.kind == TypeRef::Array) {
+      // An array type creates one ARRAY container - cap at the creation site.
+      if (depth >= static_cast<int>(asvJSONValue::MAX_NESTING_DEPTH))
+        throw asvJSONError("cpp: nesting too deep");
       auto a = asvJSONValue::makeArray();
       if (!a || !a->arr) throw asvJSONError("cpp: out of memory");
       TypeRef elem;
@@ -3690,6 +3704,9 @@ struct Reader {
     }
 
     if (rt.kind == TypeRef::Map) {
+      // A map type creates one OBJECT container - cap at the creation site.
+      if (depth >= static_cast<int>(asvJSONValue::MAX_NESTING_DEPTH))
+        throw asvJSONError("cpp: nesting too deep");
       // `std::map<K, V> m = {{k1, v1}, {k2, v2}};` -- the initializer groups
       // were computed but never looked at, so every map decoded as {} and its
       // contents vanished. Each group is one braced {key, value} pair (the

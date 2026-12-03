@@ -13,6 +13,8 @@ using namespace asvJSONInternal;
 #include <limits>
 #include <cmath>
 #include <chrono>
+#include <functional>
+#include <algorithm>
 #include <crtdbg.h>
 #ifdef _MSC_VER
 #include <excpt.h>   // GetExceptionCode / EXCEPTION_* for the SEH runner guard
@@ -6076,8 +6078,12 @@ TEST(testXMLFeatureMatrix) {
     ASSERT_EQ(j.getRoot()->get("a")->get("k")->getInt(), int64_t(2));
   }
   {
-    // Element-depth boundary (THE FIX): exactly 47 element levels parse, the
-    // 48th is the named reject; enc/dec self-consistency across the cap.
+    // Element-depth boundary (wave 106 axis 35 fix): the decoder charges one
+    // container per element (the document wrapper is the root object), so a
+    // container element is legal while depth+2 <= MAX - exactly 48 element
+    // levels parse, the 49th is the named reject. The old entry-only guard
+    // rejected the scalar leaf of a legal chain AND the encoder emitted a
+    // 48-deep document the decoder refused (the I1 self-consistency defect).
     auto chain = [](int n) {
       std::string s;
       for (int i = 0; i < n; ++i) s += "<a>";
@@ -6086,14 +6092,14 @@ TEST(testXMLFeatureMatrix) {
       return s;
     };
     asvJSON j;
-    ASSERT(j.fromXML(chain(47)));                      // documented 47
+    ASSERT(j.fromXML(chain(48)));                      // documented 48
     asvJSON bad;
-    ASSERT(!bad.fromXML(chain(48)));
+    ASSERT(!bad.fromXML(chain(49)));
     ASSERT_EQ(bad.getLastError(), std::string("XML nesting too deep"));
-    // A programmatic 47-object chain must encode AND re-parse (the encoder
+    // A programmatic 48-object chain must encode AND re-parse (the encoder
     // cap and the decoder cap must not diverge - wave 53 rule).
     std::unique_ptr<asvJSONValue> cur = asvJSONValue::makeInt(1);
-    for (int k = 0; k < 47 && cur; ++k) {
+    for (int k = 0; k < 48 && cur; ++k) {
       auto o = asvJSONValue::makeObject();
       o->obj->emplace("a", std::move(cur));
       cur = std::move(o);
@@ -21939,7 +21945,9 @@ TEST(testEncoderDepthGuards) {
   // Same class as the serialize() guard: programmatically built trees nest past
   // what any parser accepts, and the per-format recursive encoders must throw
   // (or degrade), never overflow the stack. Boundaries pinned per format:
-  // XML/SVG cap at the decoder's 47 element levels (MAX-1), YAML/TOML at 48.
+  // every format caps at exactly 48 container levels (wave 106 axis 35 -
+  // XML/SVG charge the document wrapper, so 48 element levels; YAML/TOML/BSON
+  // and the rest at 48), matching core parse().
   auto chain = [](int levels) -> std::unique_ptr<asvJSONValue> {
     std::unique_ptr<asvJSONValue> v = asvJSONValue::makeInt(7);
     for (int i = 0; i < levels; i++) {
@@ -21993,10 +22001,11 @@ TEST(testEncoderDepthGuards) {
   // overflowed the stack (0xC00000FD) inside toX(), and even moderate
   // depths emitted bytes their own decoder rejects. Boundaries mirror each
   // decoder: MsgPack container branches check `depth >= MAX` and UBJSON
-  // checks `depth > MAX` per value (children increment on every edge, so
-  // both bottom out at exactly 48 container levels), BSON documents check
-  // `depth > MAX` with the root document at level 0 and only sub-documents
-  // guarded (root + 48 nested documents encode, the 49th nested throws).
+  // caps at the creation site (wave 106 axis 7), BSON documents check
+  // `depth >= MAX` at the OBJECT/ARRAY encoder branches (wave 106 axis 35:
+  // the old `depth > MAX` let a 49-container chain encode, a tree the
+  // decoder then refused - the I1 self-consistency defect). All three
+  // bottom out at exactly 48 container levels, matching core parse().
   { // MessagePack: 48 container levels encode, the 49th throws
     auto ok = chain(MAXD);
     std::vector<uint8_t> b; ok->toMessagePack(b); ASSERT(!b.empty());
@@ -22005,8 +22014,8 @@ TEST(testEncoderDepthGuards) {
     auto huge = chain(100000); // the old crash: unbounded recursion
     mustThrow("MsgPack huge", [&] { std::vector<uint8_t> b3; huge->toMessagePack(b3); });
   }
-  { // UBJSON: entry guard per value (the scalar leaf trips it one edge
-    // after the 48th container), same effective 48-level boundary
+  { // UBJSON: creation-site cap (the scalar leaf is exempt), same effective
+    // 48-level boundary
     auto ok = chain(MAXD);
     std::vector<uint8_t> b; ok->toUBJSON(b); ASSERT(!b.empty());
     auto bad = chain(MAXD + 1);
@@ -22014,12 +22023,12 @@ TEST(testEncoderDepthGuards) {
     auto huge = chain(100000);
     mustThrow("UBJSON huge", [&] { std::vector<uint8_t> b3; huge->toUBJSON(b3); });
   }
-  { // BSON: root document is nesting level 0, member values start at 1, so
-    // the guard trips one object later than the value-level entry suggests
-    { auto ok = chain(MAXD + 1); asvJSON d; d.setRoot(std::move(ok));
+  { // BSON: the encoder OBJECT/ARRAY branches cap at `depth >= MAX`, so a
+    // 48-container chain encodes AND re-parses, the 49th throws (axis 35 fix)
+    { auto ok = chain(MAXD); asvJSON d; d.setRoot(std::move(ok));
       auto b = d.toBSON(); ASSERT(!b.empty());
       asvJSON back; ASSERT(back.fromBSON(b.data(), b.size())); }
-    { auto bad = chain(MAXD + 2);
+    { auto bad = chain(MAXD + 1);
       mustThrow("BSON", [&] { asvJSON d; d.setRoot(std::move(bad)); d.toBSON(); }); }
     { auto huge = chain(100000);
       mustThrow("BSON huge", [&] { asvJSON d; d.setRoot(std::move(huge)); d.toBSON(); }); }
@@ -22049,6 +22058,115 @@ TEST(testEncoderDepthGuards) {
       mustThrow("C++ arr chain", [&] { asvJSON d; d.setRoot(std::move(bad2)); d.toCpp(); }); }
     { auto huge = chain(100000); // the old crash: unbounded recursion
       mustThrow("C++ huge", [&] { asvJSON d; d.setRoot(std::move(huge)); d.toCpp(); }); }
+  }
+}
+
+TEST(testFormatDepthParityAll) {
+  // Wave 106 axis 35 (probes sw153/sw153b): the library-wide depth contract is
+  // "exactly 48 container levels are legal, the 49th is refused, scalars render
+  // at any depth". Two invariants were swept across every format:
+  //   I1 - an encoder must never emit a document its own decoder refuses;
+  //   I2 - a decoded tree must stay parse()-representable (depth <= 48).
+  // Five sites were fixed (BSON encoder, XML/SVG decoder, SVG encoder wrapper,
+  // TOML array-root wrap, C++ materializer). This pins the boundaries the
+  // per-format guards do not already cover, plus the documented divergences.
+  const int MAXD = static_cast<int>(asvJSONValue::MAX_NESTING_DEPTH); // 48
+  auto objChain = [](int levels) -> std::unique_ptr<asvJSONValue> {
+    std::unique_ptr<asvJSONValue> v = asvJSONValue::makeInt(7);
+    for (int i = 0; i < levels; i++) {
+      auto w = asvJSONValue::makeObject(); w->obj->emplace("a", std::move(v)); v = std::move(w);
+    }
+    return v;
+  };
+  auto arrChain = [](int levels) -> std::unique_ptr<asvJSONValue> {
+    std::unique_ptr<asvJSONValue> v = asvJSONValue::makeInt(7);
+    for (int i = 0; i < levels; i++) {
+      auto w = asvJSONValue::makeArray(); w->arr->push_back(std::move(v)); v = std::move(w);
+    }
+    return v;
+  };
+  std::function<int(const asvJSONValue*)> depth = [&](const asvJSONValue* v) -> int {
+    if (!v) return 0;
+    using T = asvJSONValue::Type;
+    if (v->type == T::OBJECT) { int m = 0; if (v->obj) for (auto& kv : *v->obj) m = std::max(m, depth(kv.second.get())); return 1 + m; }
+    if (v->type == T::ARRAY)  { int m = 0; if (v->arr) for (auto& e : *v->arr) m = std::max(m, depth(e.get())); return 1 + m; }
+    if (v->type == T::CUSTOM_TAG) return 1 + depth(v->custom_value.get());
+    return 0;
+  };
+
+  // SVG: the document-level toSVG() wraps a non-`svg` root in <svg>, which is a
+  // counted container, so a 47-object chain reaches 48 levels and round-trips;
+  // the 48th object (49 levels) throws in the encoder (axis 35 fix c). The
+  // root wrap is one-sided (svg.hpp): a single non-`svg` key re-reads with the
+  // `svg` wrapper key ADDED, so the tree is NOT equal at round 1 - the pinned
+  // invariant is the byte fixed point from round 2 (the documented drift).
+  {
+    asvJSON d; d.setRoot(objChain(47));
+    std::string e1 = d.toSVG(); ASSERT(!e1.empty());
+    asvJSON b1; ASSERT(b1.fromSVG(e1));
+    ASSERT(depth(b1.getRoot()) <= MAXD);
+    std::string e2 = b1.toSVG();
+    asvJSON b2; ASSERT(b2.fromSVG(e2));
+    std::string e3 = b2.toSVG();
+    ASSERT_EQ(e2, e3); // byte fixed point from round 2
+    asvJSON bad; bad.setRoot(objChain(48));
+    bool threw = false; try { bad.toSVG(); } catch (const asvJSONError&) { threw = true; }
+    ASSERT(threw);
+  }
+  // TOML: an ARRAY root wraps under items/value/[[item]], adding a container, so
+  // a 47-array chain reaches 48 levels and re-parses; the 48th throws (fix d).
+  {
+    asvJSON d; d.setRoot(arrChain(47));
+    std::string e = d.toTOML(); ASSERT(!e.empty());
+    asvJSON back; ASSERT(back.fromTOML(e));
+    ASSERT(depth(back.getRoot()) <= MAXD);
+    asvJSON bad; bad.setRoot(arrChain(48));
+    bool threw = false; try { bad.toTOML(); } catch (const asvJSONError&) { threw = true; }
+    ASSERT(threw);
+  }
+  // BSON: the encoder OBJECT/ARRAY branches cap at depth >= MAX, so a 48-
+  // container chain encodes AND re-parses, the 49th throws (fix a).
+  {
+    asvJSON d; d.setRoot(objChain(MAXD));
+    auto b = d.toBSON(); ASSERT(!b.empty());
+    asvJSON back; ASSERT(back.fromBSON(b.data(), b.size()));
+    ASSERT(depth(back.getRoot()) <= MAXD);
+    asvJSON bad; bad.setRoot(objChain(MAXD + 1));
+    bool threw = false; try { bad.toBSON(); } catch (const asvJSONError&) { threw = true; }
+    ASSERT(threw);
+  }
+  // C++ materializer: a 48-container chain generates, the 49th throws (fix e).
+  // unwrapRootSingleKey=false keeps the root object as a counted container (the
+  // default unwraps a single-key root, hiding one level).
+  {
+    CppWriteOptions noUnwrap; noUnwrap.unwrapRootSingleKey = false;
+    asvJSON d; d.setRoot(objChain(MAXD)); ASSERT(!d.toCpp(noUnwrap).empty());
+    asvJSON bad; bad.setRoot(objChain(MAXD + 1));
+    bool threw = false; try { bad.toCpp(noUnwrap); } catch (const asvJSONError&) { threw = true; }
+    ASSERT(threw);
+  }
+  // Documented divergence 1 - JSON Lines: the decoder ALWAYS wraps in an outer
+  // array, so a line at the cap (48 containers) decodes to depth 49, one past
+  // parse(). Accepted, never a crash; the limitation is in jsonlines.hpp.
+  {
+    asvJSON d; d.setRoot(objChain(MAXD));
+    std::string e = d.toJSONLines(); ASSERT(!e.empty());
+    asvJSON back; ASSERT(back.fromJSONLines(e));
+    ASSERT(depth(back.getRoot()) == MAXD + 1); // the documented +1 wrap
+  }
+  // protobuf wire: the schema-less ENCODER throws past the cap (I1-consistent -
+  // it never emits a tree the decoder would refuse), and a 48-container chain
+  // round-trips. The DECODER's creation-site truncation of an over-deep hand-
+  // built wire (probe sw153b Direction B) is the documented divergence, pinned
+  // by testProtobufTextDepthGuardStringAware on the text side.
+  {
+    asvJSON d; d.setRoot(objChain(MAXD));
+    auto b = d.toProtobuf();
+    asvJSON back; ASSERT(back.fromProtobuf(b.data(), b.size()));
+    ASSERT(depth(back.getRoot()) <= MAXD);
+    asvJSON bad; bad.setRoot(objChain(MAXD + 1));
+    bool threw = false; try { bad.toProtobuf(); } catch (const asvJSONError&) { threw = true; }
+    ASSERT(threw);
   }
 }
 
@@ -48209,6 +48327,7 @@ RUN(testTOONReviewFixes);
 	RUN(testSerializeDepthGuard);
 	RUN(testCustomTagDepthGuard);
 	RUN(testEncoderDepthGuards);
+	RUN(testFormatDepthParityAll);
 	RUN(testYAMLNestedAnchors);
 	RUN(testYAMLCoreMatrix);
 	RUN(testYAMLAdvancedMatrix);

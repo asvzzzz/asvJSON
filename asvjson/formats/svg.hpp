@@ -450,8 +450,8 @@ inline void asvJSONValue::toSVG(std::string& out) const {
 	asvJSONInternal::asvJSONValue_toSVG(this, out);
 }
 
-inline void asvJSONValue::toSVG(std::string& out, const std::string& name, int indent) const {
-	svgSerializeElement(out, name.empty() ? "element" : name, this, indent);
+inline void asvJSONValue::toSVG(std::string& out, const std::string& name, int indent, int depth) const {
+	svgSerializeElement(out, name.empty() ? "element" : name, this, indent, depth);
 }
 
 } // namespace asvJSONInternal

@@ -39,7 +39,11 @@
 //   OBJECTs in the tree).  The encoder does NOT proactively cap by MAX_* on
 //   large out-of-contract trees (it will still generate bytes up to the
 //   platform and the 32-bit length cap), mirroring the library's general
-//   encoding policy.
+//   encoding policy. NESTING is the exception: both the encoder and the decoder
+//   cap container depth at exactly MAX_NESTING_DEPTH (48) levels - the root
+//   document is level 1, a member/nested document at `depth` is level depth+1,
+//   and both guard at `depth >= MAX` so a 49-level tree is never emitted and
+//   never read back (the wave-102 parse()-representability contract).
 // - toBSON() throws "BSON: cannot serialize unsupported type..." for types that
 //   have no BSON mapping (e.g. CUSTOM_TAG, 0x0D Code/JavaScript, 0x0E Symbol,
 //   0x0F CodeWScope, 0x7F MaxKey, 0xFF MinKey), rather than silently emitting
@@ -110,10 +114,15 @@ inline void asvJSONValue::toBSON(std::vector<uint8_t>& out, int depth) const {
 			break;
 		}
 		case T::OBJECT: {
-			// Depth guard mirrors parseBSON's entry check (depth > MAX throws):
-			// the encoder recursed unbounded and a programmatically deep tree
-			// overflowed the stack. Scalars are never guarded on either side.
-			if (depth > static_cast<int>(asvJSONValue::MAX_NESTING_DEPTH)) throw asvJSONError("BSON nesting too deep");
+			// Depth guard mirrors parseBSON's entry check (depth >= MAX throws):
+			// the root document is level 1 and a member at `depth` is level
+			// depth+1, so guarding at depth >= MAX caps the tree at exactly
+			// MAX_NESTING_DEPTH container levels - the library-wide contract
+			// (core parse()/CBOR/MsgPack). The old `depth > MAX` let a 49-level
+			// tree encode, which fromBSON then read back as a tree serialize()
+			// null-degrades (not parse()-representable, wave-102 rule). Scalars
+			// are never guarded on either side.
+			if (depth >= static_cast<int>(asvJSONValue::MAX_NESTING_DEPTH)) throw asvJSONError("BSON nesting too deep");
 			out.push_back(0x03);
 			std::vector<uint8_t> sub;
 			sub.reserve(128);
@@ -147,7 +156,7 @@ inline void asvJSONValue::toBSON(std::vector<uint8_t>& out, int depth) const {
 			break;
 		}
 		case T::ARRAY: {
-			if (depth > static_cast<int>(asvJSONValue::MAX_NESTING_DEPTH)) throw asvJSONError("BSON nesting too deep");
+			if (depth >= static_cast<int>(asvJSONValue::MAX_NESTING_DEPTH)) throw asvJSONError("BSON nesting too deep");
 			out.push_back(0x04);
 			std::vector<uint8_t> sub;
 			sub.reserve(128);
@@ -320,7 +329,11 @@ inline void readLE64Double(const uint8_t* data, size_t& pos, double& d) {
 }
 
 inline std::unique_ptr<asvJSONValue> parseBSON(const uint8_t* data, size_t& pos, size_t dataLen, size_t depth) {
-	if (depth > asvJSONValue::MAX_NESTING_DEPTH) throw asvJSONError("BSON nesting too deep");
+	// The root document is container level 1 (depth 0); a nested document at
+	// `depth` is level depth+1. Guarding at depth >= MAX caps the tree at
+	// exactly MAX_NESTING_DEPTH levels, matching core parse() and the encoder
+	// (the old `depth > MAX` accepted a 49-level tree no parser can build).
+	if (depth >= asvJSONValue::MAX_NESTING_DEPTH) throw asvJSONError("BSON nesting too deep");
 	if (pos + 4 > dataLen) throw asvJSONError("BSON document too short");
 	uint32_t docSize;
 	size_t docStart = pos;

@@ -974,7 +974,7 @@ static size_t countSigDigits(const char* buf, size_t numLen) noexcept {
 	void toXML(std::string& out) const;
 	void toXML(std::string& out, const std::string& name, int indent, int depth = 0) const;
 	void toSVG(std::string& out) const;
-	void toSVG(std::string& out, const std::string& name, int indent) const;
+	void toSVG(std::string& out, const std::string& name, int indent, int depth = 0) const;
 	void toYAML(std::string& out, bool pretty = true) const;
 	void toYAML(std::string& out, int indent, const std::string& key, bool isArrayItem, bool pretty) const;
 	void toYAML(std::string& out, const YamlWriteOptions& opts) const;
@@ -4189,19 +4189,25 @@ inline std::string asvJSON::toSVG() const {
 	} else if (root->obj->size() == 1) {
 		auto it = root->obj->begin();
 		if (it->first == "svg") {
-			// Single "svg" key: emit directly (no double-wrap).
+			// Single "svg" key: emit directly (no double-wrap). The value IS the
+			// <svg> element, so it sits at the decoder's element depth 0.
 			it->second->toSVG(out, "svg", 0);
 		} else {
-			// Single non-svg key: wrap in <svg> to guarantee a single root.
+			// Single non-svg key: wrap in <svg> to guarantee a single root. The
+			// wrapper is a container the decoder counts (xmlParseDocument parses
+			// <svg> at element depth 0), so the member starts at depth 1 - the
+			// encoder must charge that frame or a 48-deep tree encodes and the
+			// decoder rejects it (wave 53 / axis 35).
 			out += "<svg xmlns=\"http://www.w3.org/2000/svg\">\n";
-			it->second->toSVG(out, it->first, 2);
+			it->second->toSVG(out, it->first, 2, 1);
 			out += "</svg>\n";
 		}
 	} else {
 		// Multi-key root: wrap in <svg> to guarantee a single XML root element.
+		// Same wrapper-frame charge as the single non-svg branch above.
 		out += "<svg xmlns=\"http://www.w3.org/2000/svg\">\n";
 		for (const auto& [k, v] : *(root->obj))
-			v->toSVG(out, k, 2);
+			v->toSVG(out, k, 2, 1);
 		out += "</svg>\n";
 	}
 	return out;

@@ -1476,8 +1476,14 @@ inline void asvJSONValue::toTOML(std::string& out, bool pretty) const {
   if (type == T::OBJECT) {
     tomlEmitVal(this, "", false, out, pretty);
   } else if (type == T::ARRAY && arr) {
+    // The TOML decoder ALWAYS builds a root OBJECT, so a wrapped array root sits
+    // one container deeper than the encoder's default depth 1 (root object =
+    // level 1, the array under `value`/`items` = level 2; an array-of-tables
+    // element is root object + `item` array + element = level 3). The encoder
+    // must charge those wrapper levels or a 48-deep tree encodes and the decoder
+    // rejects it (wave 53 / axis 35).
     if (!pretty) {
-      out += "value = " + tomlVal(this) + "\n";
+      out += "value = " + tomlVal(this, 2) + "\n";
     } else {
       bool allObjects = true;
       for (const auto& elem : *arr)
@@ -1485,10 +1491,10 @@ inline void asvJSONValue::toTOML(std::string& out, bool pretty) const {
       if (allObjects && !arr->empty()) {
         for (const auto& elem : *arr) {
           out += "[[item]]\n";
-          tomlEmitVal(elem.get(), "item", false, out, true);
+          tomlEmitVal(elem.get(), "item", false, out, true, 3);
         }
       } else {
-        out += "items = " + tomlVal(this) + "\n";
+        out += "items = " + tomlVal(this, 2) + "\n";
       }
     }
   } else {
