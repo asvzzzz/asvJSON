@@ -1318,6 +1318,117 @@ TEST(testOperatorEqualMatrix) {
 	}
 }
 
+TEST(testCloneValueFieldMatrix) {
+	// cloneValue is the deep-copy backbone (document copy/move ctors, applyPatch
+	// move/copy, ADE anchors, diff). testCloneValueDirect only checks INT-in-object
+	// + one independence case. Walk every node type's identity fields, deep
+	// independence, the clone==source invariant, and the depth cap (core.hpp:3128).
+	using T = asvJSONValue::Type;
+	auto eqClone = [](const asvJSONValue* src) {
+		auto c = cloneValue(src);
+		ASSERT(c != nullptr);
+		if (c) ASSERT(*c == *src);  // clone == source via operator==
+	};
+	eqClone(asvJSONValue::makeNull().get());
+	eqClone(asvJSONValue::makeBool(true).get());
+	eqClone(asvJSONValue::makeInt(INT64_MIN).get());
+	eqClone(asvJSONValue::makeDouble(3.5).get());
+
+	// DOUBLE is_float32 copied.
+	{
+		auto d = asvJSONValue::makeDouble(0.5); d->is_float32 = true;
+		auto c = cloneValue(d.get());
+		ASSERT(c && c->is_float32 && c->getDouble() == 0.5);
+	}
+	// STRING raw_number copied + byte-exact incl NUL.
+	{
+		auto s = asvJSONValue::makeString(std::string("a\0b", 3).data(), 3); s->raw_number = true;
+		auto c = cloneValue(s.get());
+		ASSERT(c && c->raw_number && c->str_data.size() == 3 && c->str_data[1] == '\0');
+	}
+	// DATETIME all three fields.
+	{
+		auto dt = asvJSONValue::makeDateTime(1700000000, 123, 300);
+		auto c = cloneValue(dt.get());
+		ASSERT(c && c->timestamp == 1700000000 && c->datetime_ms == 123 && c->tz_offset_min == 300);
+	}
+	// BINARY byte-exact incl NUL.
+	{
+		uint8_t bin[] = {0xDE, 0x00, 0xBE};
+		auto c = cloneValue(asvJSONValue::makeBinary(bin, 3).get());
+		ASSERT(c && c->bin_data.size() == 3 && c->bin_data[1] == 0 && c->bin_data[0] == 0xDE);
+	}
+	// OBJECTID str_data.
+	{
+		auto c = cloneValue(asvJSONValue::makeObjectId(std::string(12, '\x0A')).get());
+		ASSERT(c && c->str_data.size() == 12 && c->str_data[0] == '\x0A');
+	}
+	// REGEX str_data byte-exact incl MULTI-NUL (wave 78 fix).
+	{
+		auto re = asvJSONValue::makeRegex("a", "i");
+		re->str_data = std::string("a\0b\0i", 5);
+		auto c = cloneValue(re.get());
+		ASSERT(c && c->str_data == std::string("a\0b\0i", 5));
+	}
+	// TIMESTAMP value.
+	{
+		auto c = cloneValue(asvJSONValue::makeTimestamp(1234567890).get());
+		ASSERT(c && c->num == 1234567890);
+	}
+	// EXTENSION ext_type + payload.
+	{
+		uint8_t p[] = {1, 2, 3};
+		auto c = cloneValue(asvJSONValue::makeExtension(7, p, 3).get());
+		ASSERT(c && c->ext_type == 7 && c->bin_data.size() == 3 && c->bin_data[2] == 3);
+	}
+	// CUSTOM_TAG name + nested value (recursed) + null value.
+	{
+		auto ct = std::make_unique<asvJSONValue>();
+		ct->type = T::CUSTOM_TAG; ct->str_data = "mytag";
+		ct->custom_value = asvJSONValue::makeInt(42);
+		auto c = cloneValue(ct.get());
+		ASSERT(c && c->str_data == "mytag" && c->custom_value && c->custom_value->num == 42);
+		auto ct2 = std::make_unique<asvJSONValue>();
+		ct2->type = T::CUSTOM_TAG; ct2->str_data = "bare";
+		auto c2 = cloneValue(ct2.get());
+		ASSERT(c2 && c2->str_data == "bare" && !c2->custom_value);
+	}
+	// OBJECT: yaml_set + insertion order + deep independence.
+	{
+		auto o = asvJSONValue::makeObject();
+		o->obj->emplace("a", asvJSONValue::makeInt(1));
+		o->obj->emplace("b", asvJSONValue::makeInt(2));
+		o->yaml_set = true;
+		auto c = cloneValue(o.get());
+		ASSERT(c && c->yaml_set);
+		std::string order;
+		for (auto& [k, v] : *c->obj) order += k;
+		ASSERT(order == "ab");  // insertion order preserved
+		o->obj->find("a")->second = asvJSONValue::makeInt(999);
+		ASSERT(c->obj->find("a")->second->num == 1);  // deep independence
+	}
+	// ARRAY positional + deep independence.
+	{
+		auto a = asvJSONValue::makeArray();
+		a->push(asvJSONValue::makeInt(1));
+		a->push(asvJSONValue::makeInt(2));
+		auto c = cloneValue(a.get());
+		ASSERT(c && c->arr->size() == 2 && c->arr->at(0)->num == 1 && c->arr->at(1)->num == 2);
+		a->arr->at(0) = asvJSONValue::makeInt(999);
+		ASSERT(c->arr->at(0)->num == 1);  // deep independence
+	}
+	// Depth cap: 48 containers clone, 49 -> nullptr (leaf at depth 49).
+	{
+		auto mk = [](int n) {
+			auto cur = asvJSONValue::makeInt(0);
+			for (int i = 0; i < n; ++i) { auto a = asvJSONValue::makeArray(); a->push(std::move(cur)); cur = std::move(a); }
+			return cur;
+		};
+		ASSERT(cloneValue(mk(48).get()) != nullptr);
+		ASSERT(cloneValue(mk(49).get()) == nullptr);
+	}
+}
+
 TEST(testWriteReadFile) {
 	asvJSON json;
 	json.putString("name", "Test");
@@ -48401,6 +48512,7 @@ int main() {
 	RUN(testDoubleFormatterDifferential);
 	RUN(testSerializeRoundTripMatrix);
 	RUN(testOperatorEqualMatrix);
+	RUN(testCloneValueFieldMatrix);
 	
 	std::cout << "\n--- File Tests ---\n";
 	RUN(testWriteReadFile);
