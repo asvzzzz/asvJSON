@@ -3331,6 +3331,78 @@ TEST(testDeepTreeIterativeTeardown) {
 	  ASSERT(b.type == asvJSONValue::ARRAY); }
 }
 
+TEST(testOperatorEqualEquivalence) {
+	// Axis 38 pinned operator== per-type, but never checked it is an EQUIVALENCE
+	// relation. The non-trivial parts: OBJECT compares members order-INsensitively
+	// (mapFind lookup) and flag-strictly (raw_number/yaml_set identity-bearing), and
+	// DOUBLE uses raw IEEE comparison (NaN != NaN, 0.0 == -0.0). Verify over a
+	// heterogeneous corpus: reflexive (a == a, EXCEPT NaN which is IEEE-unordered by
+	// design), symmetric (a == b <=> b == a), transitive ((a == b && b == c) => a == c).
+	// diff/applyPatch/schema uniqueness all lean on this relation.
+	std::vector<std::unique_ptr<asvJSONValue>> c;
+	auto add = [&](std::unique_ptr<asvJSONValue> v) { c.push_back(std::move(v)); };
+	add(asvJSONValue::makeNull());
+	add(asvJSONValue::makeBool(true));
+	add(asvJSONValue::makeBool(false));
+	add(asvJSONValue::makeInt(0));
+	add(asvJSONValue::makeInt(1));
+	add(asvJSONValue::makeInt(2));
+	add(asvJSONValue::makeInt(-1));
+	add(asvJSONValue::makeDouble(0.0));
+	add(asvJSONValue::makeDouble(-0.0));   // == 0.0 by IEEE
+	add(asvJSONValue::makeDouble(1.0));    // != INT 1 (strict typing)
+	add(asvJSONValue::makeDouble(2.0));
+	add(asvJSONValue::makeDouble(std::nan("")));  // NaN
+	add(asvJSONValue::makeString(""));
+	add(asvJSONValue::makeString("a"));
+	add(asvJSONValue::makeString("5"));
+	{ auto s = asvJSONValue::makeString("5"); s->raw_number = true; add(std::move(s)); }  // raw "5"
+	{ auto s = asvJSONValue::makeString("5"); s->raw_number = true; add(std::move(s)); }  // raw "5" dup
+	{ auto s = asvJSONValue::makeString("5"); add(std::move(s)); }                          // plain "5" dup
+	add(asvJSONValue::makeDateTime(100, 250, 300));
+	add(asvJSONValue::makeDateTime(100, 250, 300));
+	add(asvJSONValue::makeDateTime(100, 250, 0));     // different tz
+	add(asvJSONValue::makeTimestamp(42));
+	add(asvJSONValue::makeTimestamp(42));
+	{ uint8_t b[] = {1,2,3}; add(asvJSONValue::makeBinary(b, 3)); }
+	{ uint8_t b[] = {1,2,3}; add(asvJSONValue::makeBinary(b, 3)); }
+	{ uint8_t b[] = {1,2,4}; add(asvJSONValue::makeBinary(b, 3)); }  // diff payload
+	{ auto o = asvJSONValue::makeObject(); o->obj->emplace("a", asvJSONValue::makeInt(1)); o->obj->emplace("b", asvJSONValue::makeInt(2)); add(std::move(o)); }
+	{ auto o = asvJSONValue::makeObject(); o->obj->emplace("b", asvJSONValue::makeInt(2)); o->obj->emplace("a", asvJSONValue::makeInt(1)); add(std::move(o)); }  // order swap == above
+	{ auto o = asvJSONValue::makeObject(); o->obj->emplace("a", asvJSONValue::makeInt(1)); add(std::move(o)); }  // subset, != above
+	{ auto o = asvJSONValue::makeObject(); o->yaml_set = true; o->obj->emplace("x", asvJSONValue::makeNull()); add(std::move(o)); }
+	{ auto o = asvJSONValue::makeObject(); o->obj->emplace("x", asvJSONValue::makeNull()); add(std::move(o)); }  // same map, no flag -> !=
+	{ auto a = asvJSONValue::makeArray(); a->arr->push_back(asvJSONValue::makeInt(1)); a->arr->push_back(asvJSONValue::makeInt(2)); add(std::move(a)); }
+	{ auto a = asvJSONValue::makeArray(); a->arr->push_back(asvJSONValue::makeInt(1)); a->arr->push_back(asvJSONValue::makeInt(2)); add(std::move(a)); }
+	{ auto a = asvJSONValue::makeArray(); a->arr->push_back(asvJSONValue::makeInt(2)); a->arr->push_back(asvJSONValue::makeInt(1)); add(std::move(a)); }  // order swap != (positional)
+	{ auto v = asvJSONValue::makeObject(); v->type = asvJSONValue::CUSTOM_TAG; v->str_data = "t"; v->custom_value = asvJSONValue::makeInt(5); add(std::move(v)); }
+	{ auto v = asvJSONValue::makeObject(); v->type = asvJSONValue::CUSTOM_TAG; v->str_data = "t"; v->custom_value = asvJSONValue::makeInt(5); add(std::move(v)); }
+	size_t n = c.size();
+	auto isnanNode = [](const asvJSONValue* v) { return v->type == asvJSONValue::DOUBLE && v->dbl != v->dbl; };
+	// reflexive (NaN is the documented carve-out: IEEE-unordered, NaN != NaN)
+	for (size_t i = 0; i < n; ++i) {
+	  bool eq = *c[i] == *c[i];
+	  if (isnanNode(c[i].get())) ASSERT(!eq);
+	  else ASSERT(eq);
+	}
+	// symmetric over all pairs
+	for (size_t i = 0; i < n; ++i)
+	  for (size_t j = 0; j < n; ++j)
+	    ASSERT((*c[i] == *c[j]) == (*c[j] == *c[i]));
+	// transitive over all triples
+	for (size_t i = 0; i < n; ++i)
+	  for (size_t j = 0; j < n; ++j) {
+	    if (!(*c[i] == *c[j])) continue;
+	    for (size_t k = 0; k < n; ++k)
+	      if (*c[j] == *c[k]) ASSERT(*c[i] == *c[k]);
+	  }
+	// spot-check the documented non-equalities are present in the corpus
+	ASSERT(*c[4] != *c[9]);    // INT 1 != DOUBLE 1.0
+	ASSERT(*c[7] == *c[8]);    // DOUBLE 0.0 == -0.0
+	ASSERT(*c[14] != *c[15]);  // plain "5" != raw_number "5"
+	ASSERT(*c[15] == *c[16]);  // raw_number "5" == raw_number "5"
+}
+
 TEST(testGetConstOverloads) {
 	asvJSON json;
 	json.parse(std::string("{\"x\": \"hello\"}"));
@@ -49573,6 +49645,7 @@ int main() {
 	RUN(testFactoryFieldMatrix);
 	RUN(testValueMoveSemantics);
 	RUN(testDeepTreeIterativeTeardown);
+	RUN(testOperatorEqualEquivalence);
 	
 	std::cout << "\n--- GetConst Overloads ---\n";
 	RUN(testGetConstOverloads);
