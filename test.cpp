@@ -3403,6 +3403,83 @@ TEST(testOperatorEqualEquivalence) {
 	ASSERT(*c[15] == *c[16]);  // raw_number "5" == raw_number "5"
 }
 
+TEST(testDiffOrderInsensitiveConsistency) {
+	// Axis 52 pinned operator== is an equivalence relation and order-INsensitive for
+	// OBJECT. diff() begins with `if (a == b) return;` and walks object members via
+	// mapFind, so two trees that are operator==-equal but built with a DIFFERENT key
+	// insertion order MUST produce an EMPTY patch (otherwise diff walks positionally
+	// and emits spurious replaces - a real defect that would make every reordered
+	// round-trip look like a change). Pin:
+	//   P1 self-diff empty:        diff(a,a) is an empty array
+	//   P2 reorder-invariant:      a == b (different insertion order) => diff(a,b) empty
+	//   P3 no false negatives:     diff(a,b) empty => a == b
+	//   P4 round-trip:             applyPatch(a, diff(a,b)) reproduces b
+	//   P5 nested reorder:         reordered keys at depth => empty diff
+	auto patchSize = [](const asvJSON& d) -> size_t {
+	  auto* r = d.getRoot();
+	  return r ? r->size() : 0;
+	};
+	// P1: self-diff is empty
+	{
+	  asvJSON a; a.parse(R"({"x":1,"y":{"z":2},"arr":[1,2,3]})");
+	  asvJSON d = a.diff(a);
+	  ASSERT(patchSize(d) == 0);
+	}
+	// P2: equal trees, different insertion order => empty diff
+	{
+	  asvJSON a, b;
+	  a.parse(R"({"a":1,"b":2,"c":3})");
+	  b.parse(R"({"c":3,"a":1,"b":2})");
+	  ASSERT(*a.getRoot() == *b.getRoot());
+	  asvJSON d = a.diff(b);
+	  ASSERT(patchSize(d) == 0);
+	}
+	// P2b: nested reorder
+	{
+	  asvJSON a, b;
+	  a.parse(R"({"top":{"p":1,"q":2,"r":3},"list":[{"k":1,"m":2}]})");
+	  b.parse(R"({"top":{"r":3,"q":2,"p":1},"list":[{"m":2,"k":1}]})");
+	  ASSERT(*a.getRoot() == *b.getRoot());
+	  asvJSON d = a.diff(b);
+	  ASSERT(patchSize(d) == 0);
+	}
+	// P3: empty diff => equal (no false negatives)
+	{
+	  asvJSON a, b;
+	  a.parse(R"({"a":1,"b":2})");
+	  b.parse(R"({"a":1,"b":2})");
+	  asvJSON d = a.diff(b);
+	  ASSERT(patchSize(d) == 0 && *a.getRoot() == *b.getRoot());
+	}
+	// P4: round-trip applyPatch(a, diff(a,b)) == b for several pairs
+	const char* pairs[][2] = {
+	  {R"({"a":1})", R"({"a":2})"},
+	  {R"({"a":1,"b":2})", R"({"a":1})"},
+	  {R"({"a":1})", R"({"a":1,"b":2,"c":3})"},
+	  {R"({"n":{"x":1,"y":2}})", R"({"n":{"x":9,"z":3}})"},
+	  {R"({"arr":[1,2,3,4]})", R"({"arr":[1]})"},
+	  {R"({"arr":[1,2]})", R"({"arr":[1,2,3,4,5]})"},
+	  {R"({"arr":[{"k":1},{"m":2}]})", R"({"arr":[{"k":9},{"m":2,"n":3}]})"},
+	  {R"({"a":1,"b":2,"c":3})", R"({"c":3,"b":8,"d":4})"},
+	};
+	for (auto& pr : pairs) {
+	  asvJSON a, b;
+	  bool oka = a.parse(pr[0]), okb = b.parse(pr[1]);
+	  ASSERT(oka && okb);
+	  asvJSON d = a.diff(b);
+	  bool applied = a.applyPatch(d);
+	  ASSERT(applied && a.getRoot() && b.getRoot() && *a.getRoot() == *b.getRoot());
+	}
+	// P4b: a real change is NOT empty (sanity: diff is not always-empty)
+	{
+	  asvJSON a, b;
+	  a.parse(R"({"a":1})");
+	  b.parse(R"({"a":2})");
+	  asvJSON d = a.diff(b);
+	  ASSERT(patchSize(d) == 1);
+	}
+}
+
 TEST(testGetConstOverloads) {
 	asvJSON json;
 	json.parse(std::string("{\"x\": \"hello\"}"));
@@ -49646,6 +49723,7 @@ int main() {
 	RUN(testValueMoveSemantics);
 	RUN(testDeepTreeIterativeTeardown);
 	RUN(testOperatorEqualEquivalence);
+	RUN(testDiffOrderInsensitiveConsistency);
 	
 	std::cout << "\n--- GetConst Overloads ---\n";
 	RUN(testGetConstOverloads);
