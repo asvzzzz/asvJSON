@@ -1429,6 +1429,97 @@ TEST(testCloneValueFieldMatrix) {
 	}
 }
 
+TEST(testPointerTransportMatrix) {
+	// setByPointer / getByPointer / removeByPointer are the raw RFC 6901 surface.
+	// Existing tests cover primitives, arrays, depth guards, escape, tilde, and
+	// the get/remove path vs an RFC model (wave 96) - but never a per-node-type
+	// transport matrix: set a value of EACH type at a fresh pointer, read it
+	// back, verify TYPE + value identity, then remove it and verify it is gone.
+	// The raw writer (mode 0) stores the node verbatim - no re-typing.
+	using T = asvJSONValue::Type;
+	auto transport = [](std::unique_ptr<asvJSONValue> v, T wantType) {
+		asvJSON j;
+		j.parse(std::string("{}"));
+		ASSERT(j.setByPointer("/k", std::move(v)));
+		auto* got = j.getByPointer("/k");
+		ASSERT(got != nullptr);
+		if (got) ASSERT(got->type == wantType);
+		ASSERT(j.removeByPointer("/k"));
+		ASSERT(j.getByPointer("/k") == nullptr);
+	};
+	transport(asvJSONValue::makeNull(), T::NULL_VAL);
+	transport(asvJSONValue::makeBool(true), T::BOOL_VAL);
+	transport(asvJSONValue::makeInt(INT64_MIN), T::INT);
+	transport(asvJSONValue::makeDouble(3.5), T::DOUBLE);
+	transport(asvJSONValue::makeString("hi", 2), T::STRING);
+	transport(asvJSONValue::makeDateTime(1700000000, 123, 300), T::DATETIME);
+	{
+		uint8_t bin[] = {0xDE, 0x00, 0xBE};
+		transport(asvJSONValue::makeBinary(bin, 3), T::BINARY);
+	}
+	transport(asvJSONValue::makeObjectId(std::string(12, '\x0A')), T::OBJECTID);
+	transport(asvJSONValue::makeRegex("pat", "i"), T::REGEX);
+	transport(asvJSONValue::makeTimestamp(1234567890), T::TIMESTAMP);
+	{
+		uint8_t p[] = {1, 2, 3};
+		transport(asvJSONValue::makeExtension(7, p, 3), T::EXTENSION);
+	}
+	{
+		auto ct = std::make_unique<asvJSONValue>();
+		ct->type = T::CUSTOM_TAG; ct->str_data = "mytag";
+		ct->custom_value = asvJSONValue::makeInt(42);
+		transport(std::move(ct), T::CUSTOM_TAG);
+	}
+	{
+		auto o = asvJSONValue::makeObject();
+		o->obj->emplace("a", asvJSONValue::makeInt(1));
+		transport(std::move(o), T::OBJECT);
+	}
+	{
+		auto a = asvJSONValue::makeArray();
+		a->push(asvJSONValue::makeInt(1));
+		transport(std::move(a), T::ARRAY);
+	}
+	// identity flags survive the raw set/get transport (node stored verbatim).
+	{
+		asvJSON j; j.parse(std::string("{}"));
+		auto s = asvJSONValue::makeString("18446744073709551615", 20); s->raw_number = true;
+		j.setByPointer("/k", std::move(s));
+		auto* got = j.getByPointer("/k");
+		ASSERT(got && got->type == T::STRING && got->raw_number);
+	}
+	{
+		asvJSON j; j.parse(std::string("{}"));
+		auto o = asvJSONValue::makeObject();
+		o->obj->emplace("x", asvJSONValue::makeNull());
+		o->yaml_set = true;
+		j.setByPointer("/k", std::move(o));
+		auto* got = j.getByPointer("/k");
+		ASSERT(got && got->type == T::OBJECT && got->yaml_set);
+	}
+	{
+		asvJSON j; j.parse(std::string("{}"));
+		auto d = asvJSONValue::makeDouble(0.5); d->is_float32 = true;
+		j.setByPointer("/k", std::move(d));
+		auto* got = j.getByPointer("/k");
+		ASSERT(got && got->type == T::DOUBLE && got->is_float32);
+	}
+	// value identity preserved (not just type).
+	{
+		asvJSON j; j.parse(std::string("{}"));
+		j.setByPointer("/dt", asvJSONValue::makeDateTime(1700000000, 123, 300));
+		auto* got = j.getByPointer("/dt");
+		ASSERT(got && got->timestamp == 1700000000 && got->datetime_ms == 123 && got->tz_offset_min == 300);
+	}
+	// nested path creates intermediates (raw mode 0).
+	{
+		asvJSON j; j.parse(std::string("{}"));
+		ASSERT(j.setByPointer("/a/b/c", asvJSONValue::makeInt(7)));
+		auto* got = j.getByPointer("/a/b/c");
+		ASSERT(got && got->num == 7);
+	}
+}
+
 TEST(testWriteReadFile) {
 	asvJSON json;
 	json.putString("name", "Test");
@@ -48513,6 +48604,7 @@ int main() {
 	RUN(testSerializeRoundTripMatrix);
 	RUN(testOperatorEqualMatrix);
 	RUN(testCloneValueFieldMatrix);
+	RUN(testPointerTransportMatrix);
 	
 	std::cout << "\n--- File Tests ---\n";
 	RUN(testWriteReadFile);
