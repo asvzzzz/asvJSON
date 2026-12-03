@@ -2724,6 +2724,59 @@ TEST(testJsonProxyMatrix) {
 	}
 }
 
+TEST(testGetNestedPathMatrix) {
+	// getNested is the read surface behind every document-level getX(key)
+	// accessor. Wave 70 (sw65) pinned the ESCAPING rules (\., \\) but never the
+	// bracket-index navigation (a[0].b) nor a per-node-type transport matrix.
+	// Pin: empty path returns the root, empty segment returns null; plain dotted
+	// descent; bracket indices (a[0], nested a[0][1], obj[0].field, out-of-range,
+	// non-array target, empty/non-digit/overflow digits); the wave-70 escaping
+	// rule; per-node-type transport; a missing intermediate or wrong-kind descent
+	// returns null.
+	using T = asvJSONValue::Type;
+	asvJSON j;
+	j.parse(std::string(R"({"s":"hi","i":42,"d":3.5,"b":true,"n":null,"a":{"b":{"c":7}},"arr":[10,20,30],"grid":[[1,2],[3,4]],"objs":[{"k":100},{"k":200}],"a.b":{"dotted":1},"esc\\key":{"v":2},"mix":{"list":[{"x":1},{"x":2}]}})"));
+	// (a) empty path -> root; empty segment -> null
+	ASSERT(j.getNested("") != nullptr);
+	ASSERT(j.getNested("a..b") == nullptr);
+	ASSERT(j.getNested(".") == nullptr);
+	// (b) plain dotted descent
+	{ auto* v = j.getNested("a.b.c"); ASSERT(v && v->type == T::INT && v->getInt() == 7); }
+	ASSERT(j.getNested("a.b") && j.getNested("a.b")->type == T::OBJECT);
+	ASSERT(j.getNested("a.b.zz") == nullptr);
+	ASSERT(j.getNested("a.zz.c") == nullptr);
+	ASSERT(j.getNested("i.x") == nullptr);
+	// (c) bracket indices
+	{ auto* v = j.getNested("arr[1]"); ASSERT(v && v->type == T::INT && v->getInt() == 20); }
+	ASSERT(j.getNested("arr[0]") && j.getNested("arr[0]")->getInt() == 10);
+	ASSERT(j.getNested("arr[2]") && j.getNested("arr[2]")->getInt() == 30);
+	ASSERT(j.getNested("arr[3]") == nullptr);
+	ASSERT(j.getNested("grid[1][0]") && j.getNested("grid[1][0]")->getInt() == 3);
+	ASSERT(j.getNested("grid[0][1]") && j.getNested("grid[0][1]")->getInt() == 2);
+	ASSERT(j.getNested("objs[1].k") && j.getNested("objs[1].k")->getInt() == 200);
+	ASSERT(j.getNested("mix.list[1].x") && j.getNested("mix.list[1].x")->getInt() == 2);
+	ASSERT(j.getNested("i[0]") == nullptr);   // bracket on scalar
+	ASSERT(j.getNested("a[0]") == nullptr);   // bracket on object
+	ASSERT(j.getNested("arr[]") == nullptr);  // empty digits
+	ASSERT(j.getNested("arr[x]") == nullptr); // non-digit
+	ASSERT(j.getNested("arr[99999999999999999999999]") == nullptr); // overflow
+	ASSERT(j.getNested("objs[5].k") == nullptr);
+	// (d) escaping (re-pin wave 70)
+	{ auto* v = j.getNested(R"(a\.b.dotted)"); ASSERT(v && v->type == T::INT && v->getInt() == 1); }
+	{ auto* v = j.getNested(R"(esc\\key.v)"); ASSERT(v && v->type == T::INT && v->getInt() == 2); }
+	// (e) per-node-type transport
+	ASSERT(j.getNested("s") && j.getNested("s")->type == T::STRING);
+	ASSERT(j.getNested("i") && j.getNested("i")->type == T::INT);
+	ASSERT(j.getNested("d") && j.getNested("d")->type == T::DOUBLE);
+	ASSERT(j.getNested("b") && j.getNested("b")->type == T::BOOL_VAL);
+	ASSERT(j.getNested("n") && j.getNested("n")->type == T::NULL_VAL);
+	ASSERT(j.getNested("arr") && j.getNested("arr")->type == T::ARRAY);
+	ASSERT(j.getNested("a") && j.getNested("a")->type == T::OBJECT);
+	// (f) missing top-level key / chain
+	ASSERT(j.getNested("nope") == nullptr);
+	ASSERT(j.getNested("nope.deeper[0]") == nullptr);
+}
+
 TEST(testGetConstOverloads) {
 	asvJSON json;
 	json.parse(std::string("{\"x\": \"hello\"}"));
@@ -48958,6 +49011,7 @@ int main() {
 	RUN(testSerializePrettyIndentation);
 	RUN(testSerializePrettyRoundTrip);
 	RUN(testJsonProxyMatrix);
+	RUN(testGetNestedPathMatrix);
 	
 	std::cout << "\n--- GetConst Overloads ---\n";
 	RUN(testGetConstOverloads);
