@@ -2777,6 +2777,90 @@ TEST(testGetNestedPathMatrix) {
 	ASSERT(j.getNested("nope.deeper[0]") == nullptr);
 }
 
+TEST(testRawNodeMutationMatrix) {
+	// The value-level emplace/push are the documented raw-node escape hatch.
+	// Wave 67 (sw60) noted the type-melting ("push() on an OBJECT melts it to
+	// ARRAY") but never pinned a clean matrix. Pin: emplace on a fresh OBJECT
+	// inserts and re-emplacing the SAME key REPLACES in place (insertion order
+	// preserved - the ObjectMapT update-never-moves rule); emplace on a
+	// non-OBJECT (INT/STRING/ARRAY) melts the node to OBJECT; push on a fresh
+	// ARRAY appends and push on a non-ARRAY (OBJECT/INT/STRING) melts to ARRAY;
+	// emplace(nullptr)/push(nullptr) return false and change nothing; after
+	// melting the node serializes as the new type (the stale sibling container
+	// pointer is dead - invisible to size()/serialize()).
+	using T = asvJSONValue::Type;
+	// (a) emplace on a fresh OBJECT: insert + replace-in-place (order preserved)
+	{
+		auto o = asvJSONValue::makeObject();
+		ASSERT(o->emplace("a", asvJSONValue::makeInt(1)));
+		ASSERT(o->emplace("b", asvJSONValue::makeInt(2)));
+		ASSERT(o->emplace("c", asvJSONValue::makeInt(3)));
+		ASSERT(o->size() == 3);
+		ASSERT(o->emplace("b", asvJSONValue::makeInt(99)));   // replace b in place
+		ASSERT(o->size() == 3);
+		ASSERT(o->get("b")->getInt() == 99);
+		std::string out; o->serialize(out, false);
+		ASSERT(out == "{\"a\":1,\"b\":99,\"c\":3}");           // order a,b,c preserved
+	}
+	// (b) emplace on a non-OBJECT melts to OBJECT
+	{
+		auto n = asvJSONValue::makeInt(42);
+		ASSERT(n->type == T::INT);
+		ASSERT(n->emplace("k", asvJSONValue::makeInt(7)));
+		ASSERT(n->type == T::OBJECT);
+		ASSERT(n->size() == 1 && n->get("k")->getInt() == 7);
+	}
+	{
+		auto a = asvJSONValue::makeArray();
+		a->push(asvJSONValue::makeInt(1)); a->push(asvJSONValue::makeInt(2));
+		ASSERT(a->type == T::ARRAY && a->size() == 2);
+		ASSERT(a->emplace("z", asvJSONValue::makeInt(5)));
+		ASSERT(a->type == T::OBJECT);
+		ASSERT(a->size() == 1 && a->get("z")->getInt() == 5);
+		std::string out; a->serialize(out, false);
+		ASSERT(out == "{\"z\":5}");
+	}
+	// (c) push on a fresh ARRAY appends; push on non-ARRAY melts to ARRAY
+	{
+		auto a = asvJSONValue::makeArray();
+		ASSERT(a->push(asvJSONValue::makeInt(10)));
+		ASSERT(a->push(asvJSONValue::makeInt(20)));
+		ASSERT(a->size() == 2 && a->get(0)->getInt() == 10 && a->get(1)->getInt() == 20);
+	}
+	{
+		auto o = asvJSONValue::makeObject();
+		o->emplace("x", asvJSONValue::makeInt(1));
+		ASSERT(o->type == T::OBJECT);
+		ASSERT(o->push(asvJSONValue::makeInt(5)));
+		ASSERT(o->type == T::ARRAY);
+		ASSERT(o->size() == 1 && o->get(0)->getInt() == 5);
+		std::string out; o->serialize(out, false);
+		ASSERT(out == "[5]");
+	}
+	{
+		auto n = asvJSONValue::makeString("hi");
+		ASSERT(n->push(asvJSONValue::makeInt(1)));
+		ASSERT(n->type == T::ARRAY && n->size() == 1);
+	}
+	// (d) null argument rejected, no change
+	{
+		auto o = asvJSONValue::makeObject();
+		o->emplace("a", asvJSONValue::makeInt(1));
+		ASSERT(!o->emplace("b", nullptr));
+		ASSERT(o->size() == 1 && o->type == T::OBJECT);
+		auto a = asvJSONValue::makeArray();
+		ASSERT(!a->push(nullptr));
+		ASSERT(a->size() == 0 && a->type == T::ARRAY);
+	}
+	// (e) melting a scalar to OBJECT then serializing yields the object form
+	{
+		auto n = asvJSONValue::makeBool(true);
+		n->emplace("flag", asvJSONValue::makeBool(false));
+		std::string out; n->serialize(out, false);
+		ASSERT(out == "{\"flag\":false}");
+	}
+}
+
 TEST(testGetConstOverloads) {
 	asvJSON json;
 	json.parse(std::string("{\"x\": \"hello\"}"));
@@ -49012,6 +49096,7 @@ int main() {
 	RUN(testSerializePrettyRoundTrip);
 	RUN(testJsonProxyMatrix);
 	RUN(testGetNestedPathMatrix);
+	RUN(testRawNodeMutationMatrix);
 	
 	std::cout << "\n--- GetConst Overloads ---\n";
 	RUN(testGetConstOverloads);
