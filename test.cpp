@@ -3131,6 +3131,77 @@ TEST(testApplyPatchOpsMatrix) {
 	  ASSERT(d && d->type == asvJSONValue::TIMESTAMP && d->num == 5); }
 }
 
+TEST(testFactoryFieldMatrix) {
+	// The clone (axis 39) and accessor (axis 46) matrices both ASSUME each makeX
+	// sets exactly the documented fields, but the factories themselves had never
+	// been walked as one table. Pin per factory: the right type tag; the value
+	// lands in the documented field; the cross fields stay clean (makeBinary
+	// leaves str_data empty, makeObjectId leaves bin_data empty, makeInt leaves
+	// is_float32=false and ext_type=0); the documented boundary rejects return
+	// nullptr; makeDateTime splits ms into seconds+ms (incl. the negative-ms
+	// normalization); makeObjectId stores the RAW 12 bytes; makeRegex stores
+	// "pattern\0options" byte-exact.
+	// makeString(s,len): STRING, str_data bytes, NUL-safe, bin_data clean
+	{ const char d[] = {'a','\0','b'};
+	  auto v = asvJSONValue::makeString(d, 3);
+	  ASSERT(v && v->type == asvJSONValue::STRING && v->str_data.size() == 3 && v->str_data[1] == '\0');
+	  ASSERT(v && v->bin_data.empty()); }
+	{ std::string big(asvJSONValue::MAX_STRING_LEN + 1, 'x');
+	  ASSERT(asvJSONValue::makeString(big.data(), big.size()) == nullptr);
+	  auto ok = asvJSONValue::makeString(std::string(asvJSONValue::MAX_STRING_LEN, 'x'));
+	  ASSERT(ok && ok->type == asvJSONValue::STRING); }
+	{ ASSERT(asvJSONValue::makeString(nullptr, 5) == nullptr);
+	  auto e = asvJSONValue::makeString("", 0);
+	  ASSERT(e && e->type == asvJSONValue::STRING && e->str_data.empty()); }
+	// makeObject / makeArray: container allocated, sibling null
+	{ auto o = asvJSONValue::makeObject();
+	  ASSERT(o && o->type == asvJSONValue::OBJECT && o->obj && !o->arr);
+	  auto a = asvJSONValue::makeArray();
+	  ASSERT(a && a->type == asvJSONValue::ARRAY && a->arr && !a->obj); }
+	// makeInt / makeBool / makeDouble / makeNull: scalar fields + clean cross
+	{ auto v = asvJSONValue::makeInt(-7);
+	  ASSERT(v && v->type == asvJSONValue::INT && v->num == -7 && v->is_float32 == false && v->ext_type == 0); }
+	{ auto v = asvJSONValue::makeBool(true);
+	  ASSERT(v && v->type == asvJSONValue::BOOL_VAL && v->flag == true && v->is_float32 == false && v->ext_type == 0); }
+	{ auto v = asvJSONValue::makeDouble(2.5);
+	  ASSERT(v && v->type == asvJSONValue::DOUBLE && v->dbl == 2.5 && v->is_float32 == false); }
+	{ auto v = asvJSONValue::makeNull();
+	  ASSERT(v && v->type == asvJSONValue::NULL_VAL); }
+	// makeDateTime: splits ms into seconds+ms, negative-ms normalization, tz kept
+	{ auto v = asvJSONValue::makeDateTime(100, 250, 300);
+	  ASSERT(v && v->type == asvJSONValue::DATETIME && v->timestamp == 100 && v->datetime_ms == 250 && v->tz_offset_min == 300);
+	  auto c = asvJSONValue::makeDateTime(0, 1500, 0);
+	  ASSERT(c && c->timestamp == 1 && c->datetime_ms == 500);
+	  auto n = asvJSONValue::makeDateTime(0, -1, 0);
+	  ASSERT(n && n->timestamp == -1 && n->datetime_ms == 999); }
+	// makeBinary: bin_data payload, str_data clean, empty keeps type, null+nonzero rejected
+	{ std::vector<uint8_t> pay{1,2,3};
+	  auto v = asvJSONValue::makeBinary(pay.data(), pay.size());
+	  ASSERT(v && v->type == asvJSONValue::BINARY && v->bin_data == pay && v->str_data.empty());
+	  auto e = asvJSONValue::makeBinary(nullptr, 0);
+	  ASSERT(e && e->type == asvJSONValue::BINARY && e->bin_data.empty());
+	  ASSERT(asvJSONValue::makeBinary(nullptr, 5) == nullptr); }
+	// makeExtension: ext_type + bin_data
+	{ std::vector<uint8_t> pay{9,8};
+	  auto v = asvJSONValue::makeExtension(-3, pay.data(), pay.size());
+	  ASSERT(v && v->type == asvJSONValue::EXTENSION && v->ext_type == -3 && v->bin_data == pay); }
+	// makeObjectId: RAW 12 bytes in str_data, size!=12 rejected
+	{ std::string raw(12, '\x21');
+	  auto v = asvJSONValue::makeObjectId(raw);
+	  ASSERT(v && v->type == asvJSONValue::OBJECTID && v->str_data == raw && v->bin_data.empty());
+	  ASSERT(asvJSONValue::makeObjectId(std::string_view("short")) == nullptr); }
+	// makeTimestamp: num set
+	{ auto v = asvJSONValue::makeTimestamp(4242);
+	  ASSERT(v && v->type == asvJSONValue::TIMESTAMP && v->num == 4242); }
+	// makeRegex: "pattern\0options" byte-exact; empty/null pattern rejected
+	{ auto v = asvJSONValue::makeRegex("a.c", "i");
+	  ASSERT(v && v->type == asvJSONValue::REGEX && v->str_data == std::string("a.c\0i", 5));
+	  auto noopt = asvJSONValue::makeRegex("x", nullptr);
+	  ASSERT(noopt && noopt->str_data == std::string("x\0", 2));
+	  ASSERT(asvJSONValue::makeRegex("", "i") == nullptr);
+	  ASSERT(asvJSONValue::makeRegex(nullptr, "i") == nullptr); }
+}
+
 TEST(testGetConstOverloads) {
 	asvJSON json;
 	json.parse(std::string("{\"x\": \"hello\"}"));
@@ -49370,6 +49441,7 @@ int main() {
 	RUN(testValueAccessorMatrix);
 	RUN(testDocumentMutationMatrix);
 	RUN(testApplyPatchOpsMatrix);
+	RUN(testFactoryFieldMatrix);
 	
 	std::cout << "\n--- GetConst Overloads ---\n";
 	RUN(testGetConstOverloads);
