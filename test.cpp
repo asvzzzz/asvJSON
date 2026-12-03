@@ -918,6 +918,101 @@ TEST(testFormatDoubleDotZero) {
 	}
 }
 
+TEST(testDoubleFormatterDifferential) {
+	// fmtDoubleVal / fmtDoubleValDot0 are the foundational double formatter
+	// behind the ".0" convention and the raw_number decisions. Pin its
+	// invariants directly (the per-format tests only see it through a format).
+	auto fmt = [](double d) { std::string s; asvJSONInternal::fmtDoubleVal(d, s); return s; };
+	auto fmt0 = [](double d) { std::string s; asvJSONInternal::fmtDoubleValDot0(d, s); return s; };
+	auto bitsEq = [](double a, double b) {
+		uint64_t x, y; std::memcpy(&x, &a, 8); std::memcpy(&y, &b, 8); return x == y;
+	};
+	auto strtodC = [](const std::string& s) { return std::strtod(s.c_str(), nullptr); };
+
+	// Corpus: edge doubles + a deterministic bit-pattern sweep.
+	std::vector<double> all;
+	const double edge[] = {
+		0.0, -0.0, 1.0, -1.0, 0.5, 2.5, 100000.0, 1e21, 1e-7, 1e15, 1e16,
+		3.141592653589793, 2.718281828459045, 0.1, 0.2, 0.3, 1.0/3.0,
+		std::numeric_limits<double>::min(), std::numeric_limits<double>::max(),
+		std::numeric_limits<double>::lowest(), std::numeric_limits<double>::denorm_min(),
+		std::numeric_limits<double>::epsilon(), 4.9e-324, 2.2250738585072014e-308,
+		9007199254740992.0, 9007199254740993.0, 9223372036854775808.0,
+		18446744073709551616.0, 1e308, 5e-324, 1.7976931348623157e308,
+	};
+	for (double d : edge) all.push_back(d);
+	uint64_t s = 0x9E3779B97F4A7C15ull;
+	for (int i = 0; i < 20000; ++i) {
+		s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+		double d; std::memcpy(&d, &s, 8);
+		if (std::isnan(d) || std::isinf(d)) continue;
+		all.push_back(d);
+	}
+
+	for (double d : all) {
+		std::string t = fmt(d);
+		// R5: locale-independent -- never a comma decimal point.
+		ASSERT(t.find(',') == std::string::npos);
+		// R1: round-trip exact (the whole point of to_chars shortest / %.17g).
+		ASSERT(bitsEq(strtodC(t), d));
+	}
+
+	// R3: signed zero.
+	ASSERT_EQ(fmt(0.0), std::string("0"));
+	ASSERT_EQ(fmt(-0.0), std::string("-0"));
+	ASSERT(bitsEq(strtodC(fmt(-0.0)), -0.0));
+	ASSERT(std::signbit(strtodC(fmt(-0.0))));
+
+	// R4: the ".0" wrapper appends iff the literal has no '.', 'e' or 'E'.
+	ASSERT_EQ(fmt0(1.0), std::string("1.0"));
+	ASSERT_EQ(fmt0(-0.0), std::string("-0.0"));
+	ASSERT_EQ(fmt0(2.5), std::string("2.5"));
+	ASSERT(fmt0(1e21).find(".0") == std::string::npos);  // exponent form: no suffix
+	ASSERT(fmt0(1e-7).find(".0") == std::string::npos);
+	for (double d : edge) {
+		if (d == 0.0) continue;
+		std::string t = fmt(d), t0 = fmt0(d);
+		bool needs = t.find_first_of(".eE") == std::string::npos;
+		ASSERT(t0 == (needs ? t + ".0" : t));
+	}
+
+	// R6: a finite double written by the core JSON encoder re-parses as an
+	// exact DOUBLE -- except an integral double past int64 written as a PLAIN
+	// digit run, which the parser keeps as a raw_number STRING (wave 61/63).
+	// An integral double in EXPONENT form (1e+308) is not a digit run and
+	// stays DOUBLE, so branch on the actual decoded type, not the value.
+	for (double d : edge) {
+		if (d == 0.0 || std::isnan(d) || std::isinf(d)) continue;
+		asvJSON j;
+		std::string doc = std::string("{\"d\":") + fmt0(d) + "}";
+		ASSERT(j.parse(doc));
+		const asvJSONValue* v = j.getRoot()->get("d");
+		bool intOverflow = std::fabs(d) >= 9223372036854775808.0 && std::floor(d) == d;
+		if (v->type == asvJSONValue::DOUBLE) {
+			ASSERT(bitsEq(v->getDouble(), d));
+		} else {
+			ASSERT(v->type == asvJSONValue::STRING);
+			ASSERT(v->raw_number);
+			ASSERT(intOverflow);  // only an integral overflow digit run degrades to raw
+		}
+	}
+
+	// R7: documented hazard -- fmtDoubleValDot0 stamps ".0" onto the bare
+	// "nan"/"inf" spellings, so every encoder MUST call fmtNaNInfVal first
+	// (the plist/JavaProp bug class). Pin the hazard so a refactor that
+	// "fixes" dot0 to skip non-finite is noticed, and pin the guard's output.
+	{
+		std::string nan = fmt0(std::nan(""));
+		std::string inf = fmt0(INFINITY);
+		ASSERT_EQ(nan, std::string("nan.0"));
+		ASSERT_EQ(inf, std::string("inf.0"));
+		std::string g;
+		ASSERT(asvJSONInternal::fmtNaNInfVal(std::nan(""), true, g));
+		ASSERT(g.find(".0") == std::string::npos);  // the guard's spelling is clean
+		ASSERT(!asvJSONInternal::fmtNaNInfVal(1.5, true, g));  // finite -> not handled
+	}
+}
+
 TEST(testWriteReadFile) {
 	asvJSON json;
 	json.putString("name", "Test");
@@ -47998,6 +48093,7 @@ int main() {
 	RUN(testSerializeNaNInfinity);
 	RUN(testSerializeDoubleDotZero);
 	RUN(testFormatDoubleDotZero);
+	RUN(testDoubleFormatterDifferential);
 	
 	std::cout << "\n--- File Tests ---\n";
 	RUN(testWriteReadFile);
