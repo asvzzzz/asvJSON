@@ -41501,6 +41501,26 @@ TEST(testJSONPath) {
 		ASSERT(r[1]->num == 20);
 		ASSERT(r[2]->num == 10);
 	}
+	// -- slice step 0: leniency (RFC 2.3.4.2.2 calls it invalid; we accept +
+	//    select nothing). Pinned so a future "fix" to reject it is noticed. --
+	{
+		asvJSON doc;
+		ASSERT(doc.parse(std::string_view(R"([10,20,30])")));
+		ASSERT(doc.isValidPath("$[0:3:0]"));
+		auto r = doc.query("$[0:3:0]");
+		ASSERT_EQ(r.size(), size_t(0));
+	}
+	// -- slice asymmetric clamp for a negative step (RFC Bounds: [-1, len-1]) --
+	{
+		asvJSON doc;
+		ASSERT(doc.parse(std::string_view(R"([10,20,30,40,50])")));
+		// start past the end clamps to len-1, end below -1 clamps to -1
+		auto r = doc.query("$[99:-99:-2]");
+		ASSERT_EQ(r.size(), size_t(3));
+		ASSERT(r[0]->num == 50);
+		ASSERT(r[1]->num == 30);
+		ASSERT(r[2]->num == 10);
+	}
 	// -- wildcard --
 	{
 		asvJSON doc;

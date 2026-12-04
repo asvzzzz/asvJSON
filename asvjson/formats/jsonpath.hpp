@@ -85,7 +85,11 @@
 //     described in the previous bullet) is a valid zero-arg identity call.
 //   - String literals follow the RFC escape rules, including \uXXXX escapes
 //     and surrogate pairs.
-//   - Slice semantics follow the RFC Normalize()/Bounds() algorithm exactly.
+//   - Slice semantics follow the RFC Normalize()/Bounds() algorithm exactly,
+//     with one leniency: a step of 0 is a syntax error per RFC 2.3.4.2.2, but
+//     this library ACCEPTS it (isValidPath true) and selects nothing (query
+//     empty) rather than rejecting the path. The Bounds arithmetic itself is
+//     otherwise RFC-exact, including the asymmetric clamp for a negative step.
 //   - Filters are evaluated with single-value (not nodelist) semantics: a path
 //     fragment inside a filter resolves to at most one node, so count(x) means
 //     "x selected something" (1/0), not "number of nodes in x's result set";
