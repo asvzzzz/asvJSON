@@ -3715,6 +3715,69 @@ TEST(testBinarySpecialTypeIdentity) {
 	}
 }
 
+TEST(testDateTimeTimestampTextTransport) {
+	// Axis 59: axis 58 pinned the binary formats' special-type table, axes 17/19
+	// pinned numeric/string identity, but neither pinned the DATETIME triple
+	// (timestamp + datetime_ms + tz_offset_min) and the TIMESTAMP value through the
+	// TEXT formats. Each format has a documented outcome. Pin the table.
+	using TV = asvJSONValue::Type;
+	struct F { const char* n; std::string(*e)(asvJSON&); bool(*d)(asvJSON&, const std::string&); };
+	F fmts[] = {
+	  { "json",     [](asvJSON& j)->std::string{return j.serialize();},     [](asvJSON& j,const std::string& s)->bool{return j.parse(s);} },
+	  { "json5",    [](asvJSON& j)->std::string{return j.toJSON5();},       [](asvJSON& j,const std::string& s)->bool{return j.fromJSON5(s);} },
+	  { "yaml",     [](asvJSON& j)->std::string{return j.toYAML();},        [](asvJSON& j,const std::string& s)->bool{return j.fromYAML(s);} },
+	  { "toml",     [](asvJSON& j)->std::string{return j.toTOML();},        [](asvJSON& j,const std::string& s)->bool{return j.fromTOML(s);} },
+	  { "ini",      [](asvJSON& j)->std::string{return j.toINI();},         [](asvJSON& j,const std::string& s)->bool{return j.fromINI(s);} },
+	  { "csv",      [](asvJSON& j)->std::string{return j.toCSV();},         [](asvJSON& j,const std::string& s)->bool{return j.fromCSV(s);} },
+	  { "dotenv",   [](asvJSON& j)->std::string{return j.toDotenv();},      [](asvJSON& j,const std::string& s)->bool{return j.fromDotenv(s);} },
+	  { "javaprop", [](asvJSON& j)->std::string{return j.toJavaProp();},    [](asvJSON& j,const std::string& s)->bool{return j.fromJavaProp(s);} },
+	  { "goon",     [](asvJSON& j)->std::string{return j.toGOON();},        [](asvJSON& j,const std::string& s)->bool{return j.fromGOON(s);} },
+	  { "toon",     [](asvJSON& j)->std::string{return j.toTOON();},        [](asvJSON& j,const std::string& s)->bool{return j.fromTOON(s);} },
+	  { "ron",      [](asvJSON& j)->std::string{return j.toRON();},         [](asvJSON& j,const std::string& s)->bool{return j.fromRON(s);} },
+	  { "ade",      [](asvJSON& j)->std::string{return j.toADE();},         [](asvJSON& j,const std::string& s)->bool{return j.fromADE(s);} },
+	  { "sexpr",    [](asvJSON& j)->std::string{return j.toSexpr();},       [](asvJSON& j,const std::string& s)->bool{return j.fromSexpr(s);} },
+	  { "plist",    [](asvJSON& j)->std::string{return j.toPlist();},       [](asvJSON& j,const std::string& s)->bool{return j.fromPlist(s);} },
+	  { "xml",      [](asvJSON& j)->std::string{return j.toXML();},         [](asvJSON& j,const std::string& s)->bool{return j.fromXML(s);} },
+	  { "tron",     [](asvJSON& j)->std::string{return j.toTRON();},        [](asvJSON& j,const std::string& s)->bool{return j.fromTRON(s);} },
+	};
+	auto roundTrip = [](const char* key, std::unique_ptr<asvJSONValue> v, F& f) -> asvJSON {
+	  asvJSON src; src.setRoot(asvJSONValue::makeObject());
+	  src.getRoot()->obj->emplace(std::string(key), std::move(v));
+	  std::string text; try { text = f.e(src); } catch (...) { return asvJSON{}; }
+	  asvJSON out; f.d(out, text); return out;
+	};
+	// CSV root drift: an OBJECT root decodes as an ARRAY of row objects.
+	auto getVal = [](asvJSON& o, const char* fmt, const char* key) -> asvJSONValue* {
+	  if (!o.getRoot()) return nullptr;
+	  if (std::string(fmt) == "csv") { auto* row = o.getRoot()->get((size_t)0); return row ? row->get(key) : nullptr; }
+	  return o.getRoot()->get(key);
+	};
+	// DATETIME triple is LOSSLESS through every text format (the offset rides the
+	// ISO text and core parse() re-types it).
+	for (auto& f : fmts) {
+	  asvJSON o = roundTrip("d", asvJSONValue::makeDateTime(1700000000, 123, 300), f);
+	  auto* n = getVal(o, f.n, "d");
+	  ASSERT(n && n->type == TV::DATETIME && n->timestamp == 1700000000 &&
+	         n->datetime_ms == 123 && n->tz_offset_min == 300);
+	}
+	// TIMESTAMP split: lossless (envelope/native tag) in json/json5/goon/toon/ron/
+	// ade/sexpr/xml/tron; -> INT (bare epoch) in yaml/toml/ini/plist and csv; ->
+	// STRING envelope text in dotenv/javaprop (flat formats, no quoting).
+	auto in = [](const char* n, std::initializer_list<const char*> xs){
+	  for (auto* x : xs) if (std::string(n) == x) return true; return false; };
+	for (auto& f : fmts) {
+	  asvJSON o = roundTrip("t", asvJSONValue::makeTimestamp(1234567890), f);
+	  auto* n = getVal(o, f.n, "t");
+	  ASSERT(n != nullptr);
+	  if (in(f.n, {"json","json5","goon","toon","ron","ade","sexpr","xml","tron"}))
+	    ASSERT(n->type == TV::TIMESTAMP && n->num == 1234567890);
+	  else if (in(f.n, {"yaml","toml","ini","plist","csv"}))
+	    ASSERT(n->type == TV::INT && n->num == 1234567890);
+	  else // dotenv, javaprop
+	    ASSERT(n->type == TV::STRING && n->str_data == "{\"$timestamp\":{\"t\":1234567890}}");
+	}
+}
+
 TEST(testValuesEqualAgreesWithOperatorEqual) {
 	// Two independent equality implementations: operator== (used by diff) and the free
 	// valuesEqual (used by applyPatch "test"). They must AGREE on every parser-
@@ -50109,6 +50172,7 @@ int main() {
 	RUN(testDiffSetFlagReplace);
 	RUN(testMergePatchProperties);
 	RUN(testBinarySpecialTypeIdentity);
+	RUN(testDateTimeTimestampTextTransport);
 	RUN(testValuesEqualAgreesWithOperatorEqual);
 	RUN(testSaxStreamChunkBoundaryDeterminism);
 	
