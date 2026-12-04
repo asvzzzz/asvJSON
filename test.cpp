@@ -29728,6 +29728,109 @@ TEST(testCsvEscapeInjectionModel) {
   }
 }
 
+TEST(testCsvTypeDetectModel) {
+  // The CSV cell type-detection model (formats/csv.hpp): csvNumberShapeOk is a
+  // strict JSON-number grammar gate (digits, optional .digits with >=1 fraction
+  // digit, optional exponent with >=1 digit; no trailing junk), and csvDetectType
+  // routes a bare cell to NULL (empty/null/NULL/_), BOOL (true/TRUE/T,
+  // false/FALSE/F), DATETIME (tryParseDateTime), INT (from_chars int64 over the
+  // whole cell), a raw_number STRING (all-digits int overflow, or a double with
+  // more significant digits than MAX_DOUBLE_SIG_DIGITS -- unless it leads with
+  // '+'), DOUBLE, or a plain STRING. The gates that keep a literal as STRING: a
+  // leading-zero number ("042"), a hex literal ("0x10"), a form the grammar gate
+  // rejects ("1.", "-.5", "1e", trailing junk), and a double that over/underflows
+  // from_chars. The model is pinned over every byte + a hostile numeric table +
+  // random, comparing the routing class (and the INT value) against an independent
+  // model, plus the csvNumberShapeOk grammar at nfirst 0 and 1.
+  auto mShape = [](std::string_view s, size_t p) {
+    if (p >= s.size() || s[p] < '0' || s[p] > '9') return false;
+    while (p < s.size() && s[p] >= '0' && s[p] <= '9') p++;
+    if (p < s.size() && s[p] == '.') { p++; size_t fs = p; while (p < s.size() && s[p] >= '0' && s[p] <= '9') p++; if (p == fs) return false; }
+    if (p < s.size() && (s[p] == 'e' || s[p] == 'E')) { p++; if (p < s.size() && (s[p]=='+'||s[p]=='-')) p++; size_t es = p; while (p < s.size() && s[p] >= '0' && s[p] <= '9') p++; if (p == es) return false; }
+    return p == s.size();
+  };
+  enum Cls { C_NULL, C_BOOL_T, C_BOOL_F, C_DATETIME, C_INT, C_DOUBLE, C_RAWNUM, C_STRING };
+  auto mDetect = [&](std::string_view s, long long& ival) {
+    ival = 0;
+    if (s.empty() || s=="null" || s=="NULL" || s=="_") return C_NULL;
+    if (s=="true" || s=="TRUE" || s=="T") return C_BOOL_T;
+    if (s=="false" || s=="FALSE" || s=="F") return C_BOOL_F;
+    { time_t ts = 0; int ms = 0, tz = 0; if (tryParseDateTime(s, ts, &ms, &tz)) return C_DATETIME; }
+    if (!s.empty() && (s[0]=='+'||s[0]=='-'||(s[0]>='0'&&s[0]<='9'))) {
+      size_t nfirst = (s[0]=='+'||s[0]=='-') ? 1 : 0;
+      if (s.size() > nfirst+1 && s[nfirst]=='0' && (s[nfirst+1]=='x'||s[nfirst+1]=='X')) return C_STRING;
+      bool leadZero = s.size() > nfirst+1 && s[nfirst]=='0' && s[nfirst+1]>='0' && s[nfirst+1]<='9';
+      if (!leadZero) {
+        const char* b = s.data() + (s[0]=='+' ? 1 : 0);
+        long long v; auto [ptr, ec] = std::from_chars(b, s.data()+s.size(), v);
+        if (ec == std::errc() && ptr == s.data()+s.size()) { ival = v; return C_INT; }
+        bool allDigits = (s.size() > 1);
+        const char* p0 = (s[0]=='-') ? b+1 : b;
+        for (const char* p = p0; p < s.data()+s.size(); ++p) if (*p<'0'||*p>'9') { allDigits = false; break; }
+        if (allDigits) return (s[0]=='+') ? C_STRING : C_RAWNUM;
+        if (!mShape(s, nfirst)) return C_STRING;
+        double d; auto [ptr2, ec2] = std::from_chars(b, s.data()+s.size(), d);
+        if (ec2 == std::errc() && ptr2 == s.data()+s.size()) {
+          if (asvJSONValue::countSigDigits(s.data(), s.size()) > (size_t)asvJSONValue::MAX_DOUBLE_SIG_DIGITS)
+            return (s[0]=='+') ? C_STRING : C_RAWNUM;
+          return C_DOUBLE;
+        }
+      }
+    }
+    return C_STRING;
+  };
+  auto libCls = [](const std::unique_ptr<asvJSONValue>& v, long long& ival) {
+    ival = 0;
+    switch (v->type) {
+      case asvJSONValue::NULL_VAL: return C_NULL;
+      case asvJSONValue::BOOL_VAL: return v->flag ? C_BOOL_T : C_BOOL_F;
+      case asvJSONValue::DATETIME: return C_DATETIME;
+      case asvJSONValue::INT: ival = v->num; return C_INT;
+      case asvJSONValue::DOUBLE: return C_DOUBLE;
+      case asvJSONValue::STRING: return v->raw_number ? C_RAWNUM : C_STRING;
+      default: return C_STRING;
+    }
+  };
+  auto check = [&](std::string_view s) {
+    for (size_t nf = 0; nf <= 1; nf++) ASSERT(asvJSONInternal::csvNumberShapeOk(s, nf) == mShape(s, nf));
+    auto v = asvJSONInternal::csvDetectType(s);
+    long long lv = 0, mv = 0;
+    Cls lc = libCls(v, lv), mc = mDetect(s, mv);
+    ASSERT((int)lc == (int)mc);
+    if (lc == C_INT && mc == C_INT) ASSERT(lv == mv);
+  };
+  for (int i = 0; i < 256; i++) { char c = (char)i; check(std::string_view(&c, 1)); }
+  const char* fixed[] = {
+    "", "null","NULL","_","~","nil","true","TRUE","T","true ","false","FALSE","F",
+    "0","1","-1","+1","42","-42","+42","00","007","042","-042","+042",
+    "0x10","0X10","0x","0b101","1_000","1.","-.5","+.5","1.e5","1e","1e+","1e-",
+    "1.5","-1.5","+1.5",".5","5.","1e4","1E4","1e+4","1e-4","1.5e10","0.5","-0.5",
+    "1e400","-1e400","1e-400","1e308","1e309","0.428571428571428554",
+    "9223372036854775807","9223372036854775808","-9223372036854775808","-9223372036854775809",
+    "18446744073709551616","0.1","3.14159","2020-09-13T07:32:00Z","2020-09-13","07:32:00",
+    "2020-09-13T07:32:00","1979-05-27T07:32:00Z","nan","inf","-inf","NaN","Infinity",
+    "a","abc","1a","a1","1 2"," 1","1 ","--1","++1","+-1","1-2","1.2.3","e5",".e5",
+    "1e5x","0.0","-0.0","+0","00.5","0.50","1.0","100","1e0","0e0","-1e0",
+  };
+  for (auto s : fixed) check(std::string_view(s));
+  std::mt19937_64 rng(214);
+  const char* alpha = "0123456789+-.eExX_ ";
+  for (int it = 0; it < 40000; it++) {
+    int len = (int)(rng() % 10);
+    std::string s;
+    for (int j = 0; j < len; j++) s += alpha[rng() % strlen(alpha)];
+    check(std::string_view(s));
+  }
+  const char* alpha2 = "0123456789+-.eE";
+  for (int it = 0; it < 30000; it++) {
+    int len = 1 + (int)(rng() % 8);
+    std::string s;
+    s += (rng() % 2 == 0) ? '1' : '-';
+    for (int j = 0; j < len; j++) s += alpha2[rng() % strlen(alpha2)];
+    check(std::string_view(s));
+  }
+}
+
 TEST(testDateTimeSentinelGuard) {
   // Wave 76: timegm's (time_t)-1 FAILURE SENTINEL. tryParseDateTime used to
   // accept every grammatically valid ISO string and store whatever timegm
@@ -53557,6 +53660,7 @@ RUN(testCppNameSanitizerModel);
 RUN(testYamlScalarQuotingModel);
 RUN(testTomlEscapeKeyModel);
 RUN(testCsvEscapeInjectionModel);
+RUN(testCsvTypeDetectModel);
 RUN(testDateTimeSentinelGuard);
 RUN(testCppReaderEscapeSelfConsistency);
 RUN(testYamlDotFormFloats);
