@@ -3808,6 +3808,116 @@ TEST(testMergePatchProperties) {
 	}
 }
 
+TEST(testMergeSpecialTypeTransport) {
+	// Axis 72: the merge family has set-flag coverage (axis 25) and algebraic
+	// properties (axis 57), but never a clean per-special-type transport table
+	// (parallel to the diff matrix axis 41 and the patch-transport axis 56). A
+	// non-OBJECT patch value (every special type) rides mergePatchInsert ->
+	// cloneValue, so it must land with its type and value. Pin:
+	//   - special as a patch value merged into {} -> type + value preserved
+	//   - special nested inside an object patch
+	//   - special replaces an existing scalar member
+	//   - special over an existing OBJECT member -> replace, not recurse
+	//   - special inside an ARRAY patch value (arrays copy verbatim)
+	//   - merge == applyMergePatch on a special-type patch
+	//   - a null sibling still deletes alongside a special
+	auto mk = [](int kind) -> std::unique_ptr<asvJSONValue> {
+	  switch (kind) {
+	    case 0: return asvJSONValue::makeDateTime(1700000000, 123, 300);
+	    case 1: return asvJSONValue::makeBinary(reinterpret_cast<const uint8_t*>("a\0b"), 3);
+	    case 2: return asvJSONValue::makeObjectId(std::string_view("\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c", 12));
+	    case 3: return asvJSONValue::makeRegex("a|b", "i");
+	    case 4: return asvJSONValue::makeTimestamp(1234567890);
+	    default: return asvJSONValue::makeExtension(7, reinterpret_cast<const uint8_t*>("ABCD"), 4);
+	  }
+	};
+	asvJSONValue::Type kinds[] = {
+	  asvJSONValue::DATETIME, asvJSONValue::BINARY, asvJSONValue::OBJECTID,
+	  asvJSONValue::REGEX, asvJSONValue::TIMESTAMP, asvJSONValue::EXTENSION };
+	const char* keys[] = { "dt", "bin", "oid", "re", "ts", "ext" };
+	for (int k = 0; k < 6; ++k) {
+	  // special as a patch value merged into an empty object
+	  {
+	    asvJSON t; ASSERT(t.parse("{}"));
+	    asvJSON p; auto po = asvJSONValue::makeObject();
+	    po->obj->insert_or_assign(std::string(keys[k]), mk(k));
+	    p.setRoot(std::move(po));
+	    t.merge(p);
+	    auto* v = t.getRoot()->get(keys[k]);
+	    ASSERT(v && v->type == kinds[k]);
+	    auto ref = mk(k);
+	    ASSERT(valuesEqual(v, ref.get()));
+	  }
+	  // special nested inside an object patch
+	  {
+	    asvJSON t; ASSERT(t.parse("{}"));
+	    auto inner = asvJSONValue::makeObject();
+	    inner->obj->insert_or_assign(std::string("inner"), mk(k));
+	    auto po = asvJSONValue::makeObject();
+	    po->obj->insert_or_assign(std::string("nest"), std::move(inner));
+	    asvJSON p; p.setRoot(std::move(po));
+	    t.merge(p);
+	    auto* nest = t.getRoot()->get("nest");
+	    auto* v = nest ? nest->get("inner") : nullptr;
+	    ASSERT(v && v->type == kinds[k]);
+	  }
+	  // special replaces an existing scalar member
+	  {
+	    asvJSON t; ASSERT(t.parse(R"({"v":1})"));
+	    asvJSON p; auto po = asvJSONValue::makeObject();
+	    po->obj->insert_or_assign(std::string("v"), mk(k));
+	    p.setRoot(std::move(po));
+	    t.merge(p);
+	    auto* v = t.getRoot()->get("v");
+	    ASSERT(v && v->type == kinds[k]);
+	  }
+	  // special over an existing OBJECT member -> replace, not recurse
+	  {
+	    asvJSON t; ASSERT(t.parse(R"({"v":{"a":1}})"));
+	    asvJSON p; auto po = asvJSONValue::makeObject();
+	    po->obj->insert_or_assign(std::string("v"), mk(k));
+	    p.setRoot(std::move(po));
+	    t.merge(p);
+	    auto* v = t.getRoot()->get("v");
+	    ASSERT(v && v->type == kinds[k]);
+	  }
+	  // special inside an ARRAY patch value (arrays copy verbatim)
+	  {
+	    asvJSON t; ASSERT(t.parse("{}"));
+	    auto arr = asvJSONValue::makeArray();
+	    arr->arr->push_back(mk(k));
+	    auto po = asvJSONValue::makeObject();
+	    po->obj->insert_or_assign(std::string("list"), std::move(arr));
+	    asvJSON p; p.setRoot(std::move(po));
+	    t.merge(p);
+	    auto* list = t.getRoot()->get("list");
+	    auto* v = list ? list->get(size_t(0)) : nullptr;
+	    ASSERT(v && v->type == kinds[k]);
+	  }
+	  // merge == applyMergePatch on a special-type patch
+	  {
+	    asvJSON t1, t2; ASSERT(t1.parse(R"({"keep":1})") && t2.parse(R"({"keep":1})"));
+	    asvJSON p; auto po = asvJSONValue::makeObject();
+	    po->obj->insert_or_assign(std::string(keys[k]), mk(k));
+	    p.setRoot(std::move(po));
+	    t1.merge(p);
+	    asvJSON r = t2.applyMergePatch(p);
+	    ASSERT(*t1.getRoot() == *r.getRoot());
+	  }
+	}
+	// a null-valued member still deletes alongside a special sibling
+	{
+	  asvJSON t; ASSERT(t.parse(R"({"drop":1,"v":0})"));
+	  asvJSON p; auto po = asvJSONValue::makeObject();
+	  po->obj->insert_or_assign(std::string("v"), mk(0));
+	  po->obj->insert_or_assign(std::string("drop"), asvJSONValue::makeNull());
+	  p.setRoot(std::move(po));
+	  t.merge(p);
+	  ASSERT(!t.getRoot()->hasKey("drop"));
+	  ASSERT(t.getRoot()->get("v")->type == asvJSONValue::DATETIME);
+	}
+}
+
 TEST(testBinarySpecialTypeIdentity) {
 	// Axis 58: wave 90 pinned special-type transport through the patch TEXT, axes
 	// 15/20 pinned $set/float32 transport, but neither pinned the per-format
@@ -51179,6 +51289,7 @@ int main() {
 	RUN(testDiffOrderInsensitiveConsistency);
 	RUN(testDiffSetFlagReplace);
 	RUN(testMergePatchProperties);
+	RUN(testMergeSpecialTypeTransport);
 	RUN(testBinarySpecialTypeIdentity);
 	RUN(testDateTimeTimestampTextTransport);
 	RUN(testSpecialTypeTextTransportMatrix);
