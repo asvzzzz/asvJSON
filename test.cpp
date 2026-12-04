@@ -42383,6 +42383,116 @@ TEST(testJSONPathSpecMatrix) {
   ASSERT(j.queryFirst("$.nope.nope") == nullptr);
 }
 
+TEST(testJSONPathAggregates) {
+	// min/max/sum/avg aggregate the CURRENT ARRAY node. Model (jsonpath.hpp):
+	// only INT/DOUBLE elements count; every other type (STRING incl. raw_number,
+	// BOOL, null, ARRAY, OBJECT) is SKIPPED. Empty array or no numeric element
+	// selects nothing. min/max return the best node (type preserved, ordered by
+	// value). sum keeps INT precision until int64 overflow, then DOUBLE. avg is
+	// ALWAYS DOUBLE. A non-array current node selects nothing.
+	auto one = [](asvJSON& d, const char* p) -> const asvJSONValue* {
+		auto r = d.query(p);
+		return r.size() == 1 ? r[0] : nullptr;
+	};
+	// INT-only: sum INT, avg DOUBLE, min/max INT nodes.
+	{
+		asvJSON d; ASSERT(d.parse("{\"a\":[10,20,30]}"));
+		const asvJSONValue* s = one(d, "$.a.sum()");
+		ASSERT(s && s->type == asvJSONValue::INT && s->num == 60);
+		const asvJSONValue* av = one(d, "$.a.avg()");
+		ASSERT(av && av->type == asvJSONValue::DOUBLE && av->getDouble() == 20.0);
+		const asvJSONValue* mn = one(d, "$.a.min()");
+		ASSERT(mn && mn->type == asvJSONValue::INT && mn->num == 10);
+		const asvJSONValue* mx = one(d, "$.a.max()");
+		ASSERT(mx && mx->type == asvJSONValue::INT && mx->num == 30);
+	}
+	// Mixed INT/DOUBLE: sum DOUBLE, avg DOUBLE, min/max ordered by VALUE,
+	// the winning node's TYPE is preserved (INT 1 is min, DOUBLE 2.0 is max).
+	{
+		asvJSON d; ASSERT(d.parse("{\"a\":[1,2.0,1.5]}"));
+		const asvJSONValue* s = one(d, "$.a.sum()");
+		ASSERT(s && s->type == asvJSONValue::DOUBLE && s->getDouble() == 4.5);
+		const asvJSONValue* mn = one(d, "$.a.min()");
+		ASSERT(mn && mn->type == asvJSONValue::INT && mn->num == 1);
+		const asvJSONValue* mx = one(d, "$.a.max()");
+		ASSERT(mx && mx->type == asvJSONValue::DOUBLE && mx->getDouble() == 2.0);
+	}
+	// sum keeps INT precision until int64 overflow, then switches to DOUBLE.
+	{
+		asvJSON d; ASSERT(d.parse("{\"a\":[4611686018427387904,4611686018427387903]}"));
+		const asvJSONValue* s = one(d, "$.a.sum()");   // == INT64_MAX, no overflow
+		ASSERT(s && s->type == asvJSONValue::INT && s->num == INT64_MAX);
+		d.parse("{\"a\":[9223372036854775807,1]}");     // INT64_MAX + 1 overflows
+		const asvJSONValue* s2 = one(d, "$.a.sum()");
+		ASSERT(s2 && s2->type == asvJSONValue::DOUBLE);
+	}
+	// A raw_number STRING (int64-overflow literal) is NOT numeric -> skipped.
+	{
+		asvJSON d; ASSERT(d.parse("{\"a\":[5,18446744073709551615,7]}"));
+		const asvJSONValue* s = one(d, "$.a.sum()");   // 5 + 7 only
+		ASSERT(s && s->type == asvJSONValue::INT && s->num == 12);
+		const asvJSONValue* mx = one(d, "$.a.max()");
+		ASSERT(mx && mx->type == asvJSONValue::INT && mx->num == 7);
+	}
+	// Non-numeric elements are skipped (STRING/BOOL/null/ARRAY/OBJECT).
+	{
+		asvJSON d; ASSERT(d.parse("{\"a\":[\"x\",true,null,[1,2],{\"k\":1},3,4]}"));
+		const asvJSONValue* s = one(d, "$.a.sum()");
+		ASSERT(s && s->type == asvJSONValue::INT && s->num == 7);
+		const asvJSONValue* av = one(d, "$.a.avg()");
+		ASSERT(av && av->type == asvJSONValue::DOUBLE && av->getDouble() == 3.5);
+	}
+	// Empty array / all-non-numeric -> selects nothing.
+	{
+		asvJSON d; ASSERT(d.parse("{\"a\":[]}"));
+		ASSERT(one(d, "$.a.sum()") == nullptr);
+		ASSERT(one(d, "$.a.min()") == nullptr);
+		ASSERT(one(d, "$.a.max()") == nullptr);
+		ASSERT(one(d, "$.a.avg()") == nullptr);
+		d.parse("{\"a\":[\"x\",true,null]}");
+		ASSERT(one(d, "$.a.sum()") == nullptr);
+		ASSERT(one(d, "$.a.min()") == nullptr);
+	}
+	// Single element: sum keeps the element type, avg is DOUBLE, min==max.
+	{
+		asvJSON d; ASSERT(d.parse("{\"a\":[7]}"));
+		const asvJSONValue* s = one(d, "$.a.sum()");
+		ASSERT(s && s->type == asvJSONValue::INT && s->num == 7);
+		const asvJSONValue* av = one(d, "$.a.avg()");
+		ASSERT(av && av->type == asvJSONValue::DOUBLE && av->getDouble() == 7.0);
+		d.parse("{\"a\":[2.5]}");
+		const asvJSONValue* s2 = one(d, "$.a.sum()");
+		ASSERT(s2 && s2->type == asvJSONValue::DOUBLE && s2->getDouble() == 2.5);
+	}
+	// A non-array current node selects nothing.
+	{
+		asvJSON d; ASSERT(d.parse("{\"a\":5}"));
+		ASSERT(one(d, "$.a.sum()") == nullptr);
+		d.parse("{\"a\":\"str\"}");
+		ASSERT(one(d, "$.a.min()") == nullptr);
+		d.parse("{\"a\":{\"k\":1}}");
+		ASSERT(one(d, "$.a.avg()") == nullptr);
+	}
+	// Negative values: sign handling.
+	{
+		asvJSON d; ASSERT(d.parse("{\"a\":[-5,-1,-3]}"));
+		const asvJSONValue* s = one(d, "$.a.sum()");
+		ASSERT(s && s->type == asvJSONValue::INT && s->num == -9);
+		const asvJSONValue* mn = one(d, "$.a.min()");
+		ASSERT(mn && mn->num == -5);
+		const asvJSONValue* mx = one(d, "$.a.max()");
+		ASSERT(mx && mx->num == -1);
+	}
+	// avg of INTs that is not integral -> DOUBLE fraction; sum stays INT.
+	{
+		asvJSON d; ASSERT(d.parse("{\"a\":[1,2]}"));
+		const asvJSONValue* av = one(d, "$.a.avg()");
+		ASSERT(av && av->type == asvJSONValue::DOUBLE && av->getDouble() == 1.5);
+		const asvJSONValue* s = one(d, "$.a.sum()");
+		ASSERT(s && s->type == asvJSONValue::INT && s->num == 3);
+	}
+}
+
 TEST(testJSONPathSpecFixes) {
 	// -- filter number grammar: `number = (int / "-0") [ frac ] [ exp ]` --
 	{
@@ -52045,6 +52155,7 @@ RUN(testSchemaJsonPointerRefs);
 	RUN(testJSONPath);
 	RUN(testJSONPathExtras);
 	RUN(testJSONPathValidator);
+	RUN(testJSONPathAggregates);
 	RUN(testJSONPathSpecFixes);
 	RUN(testJSONPathSpecMatrix);
 	RUN(testJSONPathIdentityFlagFilters);
