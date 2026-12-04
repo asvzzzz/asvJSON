@@ -28806,6 +28806,80 @@ TEST(testMultipleOfExactIntDivisor) {
   ASSERT( mulOk("10.0", "2.0"));
 }
 
+TEST(testUtf8LengthModel) {
+  // utf8Length (schema.hpp, the minLength/maxLength backend) is a private static;
+  // recover it through the public validate() surface. minLength:K is valid iff
+  // utf8Length >= K, so the LARGEST valid K equals utf8Length; maxLength:K is
+  // valid iff utf8Length <= K, so the SMALLEST valid K equals utf8Length. For
+  // VALID UTF-8 it counts code points (lead bytes); for INVALID bytes it is
+  // lenient by design (a stray continuation = 1, a multi-byte lead consumes its
+  // declared length even when the next byte is not a continuation, a truncated
+  // tail counts once and the scan resumes - so "\xE0\x41" is 2).
+  auto encCp = [](unsigned cp) {
+    std::string o;
+    if (cp < 0x80) o += (char)cp;
+    else if (cp < 0x800) { o += (char)(0xC0|(cp>>6)); o += (char)(0x80|(cp&0x3F)); }
+    else if (cp < 0x10000) { o += (char)(0xE0|(cp>>12)); o += (char)(0x80|((cp>>6)&0x3F)); o += (char)(0x80|(cp&0x3F)); }
+    else { o += (char)(0xF0|(cp>>18)); o += (char)(0x80|((cp>>12)&0x3F)); o += (char)(0x80|((cp>>6)&0x3F)); o += (char)(0x80|(cp&0x3F)); }
+    return o;
+  };
+  auto refCp = [](const std::string& s) -> int64_t {
+    int64_t n = 0; for (unsigned char b : s) if ((b & 0xC0) != 0x80) n++; return n;
+  };
+  auto lenOk = [](const std::string& s, const char* kw, int64_t K) -> bool {
+    asvJSON sch; if (!sch.parse(std::string("{\"") + kw + "\":" + std::to_string(K) + "}")) return false;
+    auto v = asvJSONValue::makeString(s.data(), s.size());
+    SchemaValidator sv; return sv.validate(v.get(), sch.getRoot());
+  };
+  auto checkLen = [&](const std::string& s, int64_t want) {
+    int64_t hi = (int64_t)s.size() + 2, minK = -1, maxK = -1;
+    for (int64_t K = hi; K >= 0; K--) if (lenOk(s, "minLength", K)) { minK = K; break; }
+    for (int64_t K = 0; K <= hi; K++) if (lenOk(s, "maxLength", K)) { maxK = K; break; }
+    ASSERT_EQ(minK, want); ASSERT_EQ(maxK, want);
+  };
+  // 1) single code points across every boundary class -> 1 code point each
+  const unsigned cps[] = {0x00,0x01,0x41,0x7F,0x80,0x7FF,0x800,0x801,0xFFF,0x1000,
+                          0xD7FF,0xE000,0xFFFD,0xFFFF,0x10000,0x1F600,0x10FFFF};
+  for (unsigned cp : cps) checkLen(encCp(cp), 1);
+  // 2) random valid UTF-8 -> lead-byte count
+  std::mt19937_64 rng(205);
+  for (int t = 0; t < 2000; t++) {
+    std::string s; int n = (int)(rng() % 12);
+    for (int i = 0; i < n; i++) {
+      unsigned cp;
+      switch (rng() % 4) {
+        case 0: cp = rng() % 0x80; break;
+        case 1: cp = 0x80 + rng() % 0x780; break;
+        case 2: { cp = 0x800 + rng() % 0xF800; if (cp >= 0xD800 && cp <= 0xDFFF) cp = 0x2000; } break;
+        default: cp = 0x10000 + rng() % 0x100000; break;
+      }
+      s += encCp(cp);
+    }
+    checkLen(s, refCp(s));
+  }
+  // 3) documented lenient model for INVALID bytes (fixed table)
+  struct Row { const char* bytes; size_t len; int64_t want; };
+  const Row inv[] = {
+    { "\x80", 1, 1 },                 // stray continuation -> 1
+    { "\xBF\xBF", 2, 2 },             // two stray -> 2
+    { "\xC2", 1, 1 },                 // truncated 2-byte lead -> 1
+    { "\xE0\x41", 2, 2 },             // truncated 3-byte lead -> 1, then 'A' -> 2
+    { "\xC2\x41", 2, 1 },             // 0xC2 consumes 'A' regardless -> 1
+    { "\xFF\x80\x80\x80", 4, 1 },     // invalid lead 0xFF treated as 4-byte -> 1
+    { "\xF4\x8F\xBF\xBF", 4, 1 },     // valid U+10FFFF -> 1
+    { "\xC0\x80", 2, 1 },             // overlong lead -> 1
+    { "\xED\xA0\x80", 3, 1 },         // WTF-8 surrogate -> 1
+    { "a\x80" "b", 3, 3 },            // 'a' + stray + 'b' -> 3
+  };
+  for (auto& r : inv) checkLen(std::string(r.bytes, r.len), r.want);
+  // 4) empty string -> 0
+  checkLen("", 0);
+  // 5) minLength=0 always valid; maxLength=0 only for the empty string
+  ASSERT(lenOk("abc", "minLength", 0));
+  ASSERT(!lenOk("abc", "maxLength", 0));
+  ASSERT(lenOk("", "maxLength", 0));
+}
+
 TEST(testDateTimeSentinelGuard) {
   // Wave 76: timegm's (time_t)-1 FAILURE SENTINEL. tryParseDateTime used to
   // accept every grammatically valid ISO string and store whatever timegm
@@ -52626,6 +52700,7 @@ RUN(testXmlPinPredicateMirror);
 RUN(testObjectIdHexInverse);
 RUN(testCompareIntDoubleExact);
 RUN(testMultipleOfExactIntDivisor);
+RUN(testUtf8LengthModel);
 RUN(testDateTimeSentinelGuard);
 RUN(testCppReaderEscapeSelfConsistency);
 RUN(testYamlDotFormFloats);
