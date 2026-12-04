@@ -173,6 +173,25 @@ inline bool yamlNeedQuoteOpt(std::string_view s, const YamlWriteOptions& o) {
 	return yamlNeedsQuotes(s);
 }
 
+// A raw_number STRING carries an exact numeric literal the parser could not
+// round-trip as a double/int (int64 overflow, >17 significant digits). The flag
+// is identity-bearing (wave 61), and YAML's ONLY spelling that restores it is
+// the BARE literal - core parse() re-types the bare token back to a raw_number
+// STRING, while a QUOTED one re-reads as a plain STRING and the flag is lost.
+// So a raw_number STRING is written bare (the INI/dotenv emitText rule), even
+// under alwaysQuoteStrings: quoting it would silently change the data, and the
+// identity rule outranks the cosmetic quoting knob. Guarded to a clean number-
+// token shape (the exact set core parse() produces); a raw node carrying the
+// flag on arbitrary text is not parser-representable and keeps the normal
+// quoting (the flag is unrecoverable there anyway).
+inline bool yamlRawNumberBare(std::string_view s) {
+	if (s.empty()) return false;
+	for (char c : s)
+		if (!((c >= '0' && c <= '9') || c == '.' || c == '+' || c == '-' ||
+		      c == 'e' || c == 'E')) return false;
+	return true;
+}
+
 // CUSTOM_TAG tag spelling. The bare form `!name` is only safe when `name` is a
 // single token that the tag scan cannot dispatch elsewhere: a name holding a
 // space made `v: !a b 7` decode as the tag `a` with value `b 7` (the KEY and
@@ -319,7 +338,8 @@ inline bool yamlTryFlowVal(const asvJSONValue* v, std::string& out, const YamlWr
 				out += yamlDQuote(v->str_data);
 				return true;
 			}
-			if (yamlNeedQuoteOpt(v->str_data, o)) out += yamlQuoteStr(v->str_data, o);
+			if (v->raw_number && yamlRawNumberBare(v->str_data)) out += v->str_data;
+			else if (yamlNeedQuoteOpt(v->str_data, o)) out += yamlQuoteStr(v->str_data, o);
 			else out += v->str_data;
 			return true;
 		}
@@ -546,6 +566,8 @@ if (j > 0 && j < frag.size() && frag[0] == ' ') hasLeadSpace = true;
 				}
 			} else if (v->str_data.find('\n') != std::string_view::npos) {
 				out += prefix() + yamlDQuote(v->str_data) + yamlTrail(v, wc) + "\n";
+			} else if (v->raw_number && yamlRawNumberBare(v->str_data)) {
+				out += prefix() + v->str_data + yamlTrail(v, wc) + "\n";
 			} else if (yamlNeedQuoteOpt(v->str_data, o)) {
 				out += prefix() + yamlQuoteStr(v->str_data, o) + yamlTrail(v, wc) + "\n";
 			} else {

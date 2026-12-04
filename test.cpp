@@ -28155,6 +28155,120 @@ TEST(testYamlWriteOptionsMatrix) {
   }
 }
 
+TEST(testYamlSpecialTypeStyles) {
+  // Axis 67: special types + identity flags through the YamlWriteOptions styles.
+  // The real defect this pins: a raw_number STRING (int64-overflow / over-precise
+  // decimal) was QUOTED by the YAML encoder (it looks numeric), so the round trip
+  // re-read it as a plain STRING and the identity-bearing flag was lost (wave 61).
+  // The fix writes a raw_number STRING BARE - the only YAML spelling core parse()
+  // re-types back to raw_number (the INI/dotenv emitText rule).
+  auto build = []() {
+    asvJSON j;
+    ASSERT(j.parse(std::string_view(R"({"s":"x"})")));
+    auto* r = j.getRoot();
+    r->obj->emplace("dt", asvJSONValue::makeDateTime(1700000000, 123, 300));
+    r->obj->emplace("bin", asvJSONValue::makeBinary(
+      reinterpret_cast<const uint8_t*>("a\0b"), 3));
+    r->obj->emplace("oid", asvJSONValue::makeObjectId(
+      std::string_view("\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c", 12)));
+    r->obj->emplace("re", asvJSONValue::makeRegex("a|b", "i"));
+    r->obj->emplace("ts", asvJSONValue::makeTimestamp(1234567890));
+    r->obj->emplace("ext", asvJSONValue::makeExtension(
+      7, reinterpret_cast<const uint8_t*>("ABCD"), 4));
+    auto ct = asvJSONValue::makeNull();
+    ct->type = asvJSONValue::CUSTOM_TAG;
+    ct->str_data = "mytag";
+    ct->custom_value = asvJSONValue::makeInt(42);
+    r->obj->emplace("ct", std::move(ct));
+    auto raw = asvJSONValue::makeString("18446744073709551615", 20);
+    raw->raw_number = true;
+    r->obj->emplace("raw", std::move(raw));
+    auto st = asvJSONValue::makeObject();
+    st->yaml_set = true;
+    st->obj->emplace("a", asvJSONValue::makeNull());
+    st->obj->emplace("b", asvJSONValue::makeNull());
+    r->obj->emplace("set", std::move(st));
+    auto f32 = asvJSONValue::makeDouble(1.5);
+    f32->is_float32 = true;
+    r->obj->emplace("f32", std::move(f32));
+    return j;
+  };
+  using Style = YamlWriteOptions::Style;
+  const Style styles[] = { Style::Block, Style::Auto, Style::Flow };
+  for (Style st : styles)
+    for (int iw : { 1, 2, 4 }) {
+      asvJSON j = build();
+      YamlWriteOptions o; o.style = st; o.indentWidth = iw;
+      std::string e1 = j.toYAML(o);
+      asvJSON d;
+      ASSERT_MSG(d.fromYAML(std::string_view(e1)), e1.c_str());
+      // raw_number STRING keeps its flag through every style (the fix).
+      auto* raw = d.getRoot()->get("raw");
+      ASSERT(raw && raw->type == asvJSONValue::STRING && raw->raw_number);
+      // yaml_set OBJECT keeps its flag.
+      auto* set = d.getRoot()->get("set");
+      ASSERT(set && set->type == asvJSONValue::OBJECT && set->yaml_set);
+      // DATETIME triple, BINARY payload, OBJECTID, REGEX, EXTENSION, CUSTOM_TAG.
+      auto* dt = d.getRoot()->get("dt");
+      ASSERT(dt && dt->type == asvJSONValue::DATETIME && dt->timestamp == 1700000000 &&
+             dt->datetime_ms == 123 && dt->tz_offset_min == 300);
+      auto* bin = d.getRoot()->get("bin");
+      ASSERT(bin && bin->type == asvJSONValue::BINARY && bin->bin_data.size() == 3);
+      auto* oid = d.getRoot()->get("oid");
+      ASSERT(oid && oid->type == asvJSONValue::OBJECTID);
+      auto* re = d.getRoot()->get("re");
+      ASSERT(re && re->type == asvJSONValue::REGEX);
+      auto* ext = d.getRoot()->get("ext");
+      ASSERT(ext && ext->type == asvJSONValue::EXTENSION && ext->ext_type == 7);
+      auto* ct = d.getRoot()->get("ct");
+      ASSERT(ct && ct->type == asvJSONValue::CUSTOM_TAG && ct->str_data == "mytag");
+      // Documented loss: a TIMESTAMP has no YAML spelling, bare epoch -> INT.
+      auto* ts = d.getRoot()->get("ts");
+      ASSERT(ts && ts->type == asvJSONValue::INT && ts->num == 1234567890);
+      // Compare the rest of the tree with `ts` removed from both sides.
+      auto srcC = asvJSONInternal::cloneValue(j.getRoot());
+      auto decC = asvJSONInternal::cloneValue(d.getRoot());
+      srcC->obj->erase("ts");
+      decC->obj->erase("ts");
+      ASSERT(*srcC == *decC);
+      // byte fixed point on the full tree.
+      ASSERT_EQ(e1, d.toYAML(o));
+    }
+  // The fix also holds on the plain toYAML(bool) entry point (shared STRING case).
+  {
+    asvJSON j = build();
+    std::string e1 = j.toYAML(false);
+    asvJSON d;
+    ASSERT(d.fromYAML(std::string_view(e1)));
+    auto* raw = d.getRoot()->get("raw");
+    ASSERT(raw && raw->raw_number);
+  }
+  // A raw_number STRING stays bare even under alwaysQuoteStrings (identity wins
+  // over the cosmetic quoting knob - quoting it would change the data).
+  {
+    asvJSON j;
+    ASSERT(j.parse(std::string_view(R"({"raw":18446744073709551615})")));
+    ASSERT(j.getRoot()->get("raw")->raw_number);
+    YamlWriteOptions o; o.style = Style::Block; o.alwaysQuoteStrings = true;
+    std::string e = j.toYAML(o);
+    ASSERT_MSG(e.find("18446744073709551615") != std::string::npos &&
+               e.find("'18446744073709551615'") == std::string::npos &&
+               e.find("\"18446744073709551615\"") == std::string::npos, e.c_str());
+    asvJSON d; ASSERT(d.fromYAML(std::string_view(e)));
+    ASSERT(d.getRoot()->get("raw")->raw_number);
+  }
+  // A PLAIN (non-raw) STRING with the same text is still quoted (stays STRING).
+  {
+    asvJSON j;
+    ASSERT(j.parse(std::string_view(R"({"s":"5"})")));
+    YamlWriteOptions o; o.style = Style::Block;
+    std::string e = j.toYAML(o);
+    asvJSON d; ASSERT(d.fromYAML(std::string_view(e)));
+    auto* s = d.getRoot()->get("s");
+    ASSERT(s && s->type == asvJSONValue::STRING && !s->raw_number);
+  }
+}
+
 TEST(testSpecialTypeEnvelopeStrictness) {
   // Malformed special-type envelopes/markers must NEVER fabricate a typed
   // value that rewrites the data (the old core $oid site turned "NNNN..."
@@ -51100,6 +51214,7 @@ RUN(testCppReaderEscapeSelfConsistency);
 RUN(testYamlDotFormFloats);
 RUN(testYamlIndentWidthOne);
 RUN(testYamlWriteOptionsMatrix);
+RUN(testYamlSpecialTypeStyles);
 RUN(testSpecialTypeEnvelopeStrictness);
 RUN(testRegexNulGuard);
 RUN(testRonCommentPathKeys);
