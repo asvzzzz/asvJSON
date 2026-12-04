@@ -1356,6 +1356,16 @@ private:
 	std::string_view json;
 	size_t pos = 0;
 	int parseDepth = 0;
+	// When set, parseStringOrSpecial must NOT infer a DATETIME from an
+	// RFC3339-shaped string: the string is a literal payload of an Extended-JSON
+	// marker envelope ($regex pattern / $options, or a $customTag "name"). The
+	// marker detection at the end of parseObject requires these slots to stay
+	// STRING; if the datetime inference re-typed them the envelope was silently
+	// left a plain OBJECT and the value's type was lost on round-trip.
+	bool suppressDtInfer = false;
+	// True while parsing the {"name":...,"value":...} payload object of a
+	// $customTag marker, so its "name" slot is treated as a literal string.
+	bool inCustomTagPayload = false;
 	FormatType formatType = FormatType::Unknown;
 	bool dirty_ = false;
 	std::vector<std::unique_ptr<asvJSONValue>> pathOwned;
@@ -1495,7 +1505,7 @@ private:
 
 	std::unique_ptr<asvJSONValue> parseStringOrSpecial() {
 		std::string_view raw = parseStringRaw();
-		if (raw.size() >= 20 && raw[4] == '-' && raw[7] == '-' && raw[10] == 'T') {
+		if (!suppressDtInfer && raw.size() >= 20 && raw[4] == '-' && raw[7] == '-' && raw[10] == 'T') {
 			time_t ts;
 			int ms = 0;
 			int tz = 0;
@@ -1518,6 +1528,10 @@ private:
 		if (!asvJSONValue::checkNestingDepth(++parseDepth)) { --parseDepth; throw asvJSONError("Maximum nesting depth exceeded"); }
 		auto obj = asvJSONValue::makeObject();
 		if (!obj) { --parseDepth; throw asvJSONError("Failed to allocate object"); }
+		// Consume the custom-tag-payload context for THIS object: it tells us whether
+		// our own keys are the {"name":...,"value":...} slots of a $customTag envelope.
+		bool thisIsCustomTagPayload = inCustomTagPayload;
+		inCustomTagPayload = false;
 		next();
 		size_t objSize = 0;
 		try {
@@ -1529,7 +1543,18 @@ private:
 				skip();
 				if (cur() != ':') throw asvJSONError("Expected ':'");
 				next();
+				// Extended-JSON marker string slots must stay a literal STRING (see the
+				// suppressDtInfer field): the $regex pattern / $options, and the "name"
+				// of a $customTag payload. Otherwise an RFC3339-shaped pattern/name is
+				// re-typed as DATETIME and the envelope is silently left a plain OBJECT,
+				// losing the REGEX / CUSTOM_TAG type on round-trip.
+				suppressDtInfer = (key == "$regex" || key == "$options") ||
+				                  (thisIsCustomTagPayload && key == "name");
+				// A $customTag value is the payload object: tell the child parseObject.
+				inCustomTagPayload = (key == "$customTag");
 				auto val = parseValue();
+				suppressDtInfer = false;
+				inCustomTagPayload = false;
 				if (!val) { --parseDepth; throw asvJSONError("Failed to parse object value"); }
 				// One hash lookup: replace in place on duplicate keys (last
 				// wins), insert otherwise. insert_or_assign reports whether a
@@ -1856,6 +1881,8 @@ public:
 		  dirty_(other.dirty_) {
 		other.pos = 0;
 		other.parseDepth = 0;
+		other.suppressDtInfer = false;
+		other.inCustomTagPayload = false;
 		other.formatType = FormatType::Unknown;
 		other.json = std::string_view();
 		other.dirty_ = false;
@@ -1887,6 +1914,8 @@ public:
 			dirty_ = other.dirty_;
 			other.pos = 0;
 			other.parseDepth = 0;
+			other.suppressDtInfer = false;
+			other.inCustomTagPayload = false;
 			other.formatType = FormatType::Unknown;
 			other.json = std::string_view();
 			other.dirty_ = false;
@@ -1919,6 +1948,8 @@ public:
 			json = jsonBuf;
 			pos = 0;
 			parseDepth = 0;
+			suppressDtInfer = false;
+			inCustomTagPayload = false;
 			root = parseValue();
 			skip();
 			if (pos != json.size()) { root = nullptr; lastError = "Trailing chars"; return false; }

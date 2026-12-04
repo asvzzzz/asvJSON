@@ -30428,6 +30428,102 @@ TEST(testToonScalarQuotingModel) {
   }
 }
 
+TEST(testMarkerSlotDatetimeSuppression) {
+  // The core JSON parser infers a DATETIME from an RFC3339-shaped string (by
+  // design). But the Extended-JSON marker envelopes - the $regex pattern /
+  // $options, and a $customTag "name" - must keep those slots as a literal
+  // STRING, otherwise the marker detection at the end of parseObject (which
+  // requires type == STRING) fails and the envelope is silently left a plain
+  // OBJECT: the REGEX / CUSTOM_TAG type is LOST on round-trip. The parser
+  // suppresses the inference in exactly those slots (suppressDtInfer /
+  // inCustomTagPayload), preserving the original text byte-exact (a DATETIME
+  // re-render via fmtDateTimeVal would NOT be an exact inverse: it pads
+  // fractional seconds, normalises the offset form and folds a leap second).
+  const char* DT = "2020-09-13T07:32:00Z";
+  const char* DT_OFF = "2020-09-13T07:32:00+03:00";
+
+  // 1. $regex whose PATTERN is an offset datetime is recognized as REGEX.
+  { asvJSON j; ASSERT(j.parse(std::string("{\"k\":{\"$regex\":\"") + DT + "\",\"$options\":\"gi\"}}"));
+    asvJSONValue* m = j.get("k");
+    ASSERT(m && m->type == asvJSONValue::REGEX);
+    ASSERT(std::string(j.getRegexPattern("k")) == DT);
+    ASSERT(std::string(j.getRegexOptions("k")) == "gi"); }
+  { asvJSON j; ASSERT(j.parse(std::string("{\"k\":{\"$regex\":\"") + DT_OFF + "\"}}"));
+    asvJSONValue* m = j.get("k");
+    ASSERT(m && m->type == asvJSONValue::REGEX);
+    ASSERT(std::string(j.getRegexPattern("k")) == DT_OFF); }
+
+  // 2. Core JSON serialize()->parse() round-trip of such a REGEX keeps type+text.
+  { asvJSON s; ASSERT(s.putRegex("k", DT, "gi"));
+    std::string js = s.serialize();
+    asvJSON b; ASSERT(b.parse(js));
+    asvJSONValue* m = b.get("k");
+    ASSERT(m && m->type == asvJSONValue::REGEX);
+    ASSERT(std::string(b.getRegexPattern("k")) == DT);
+    ASSERT(std::string(b.getRegexOptions("k")) == "gi"); }
+
+  // 3. $options that is an offset datetime stays STRING (options are flags).
+  { asvJSON j; ASSERT(j.parse(std::string("{\"k\":{\"$regex\":\"abc\",\"$options\":\"") + DT + "\"}}"));
+    asvJSONValue* m = j.get("k");
+    ASSERT(m && m->type == asvJSONValue::REGEX);
+    ASSERT(std::string(j.getRegexPattern("k")) == "abc");
+    ASSERT(std::string(j.getRegexOptions("k")) == DT); }
+
+  // 4. $customTag whose NAME is an offset datetime is recognized as CUSTOM_TAG,
+  //    and survives serialize()->parse() with the name text preserved exactly.
+  { asvJSON j; ASSERT(j.parse(std::string("{\"x\":{\"$customTag\":{\"name\":\"") + DT + "\",\"value\":1}}}"));
+    asvJSONValue* m = j.get("x");
+    ASSERT(m && m->type == asvJSONValue::CUSTOM_TAG);
+    ASSERT(m->str_data == DT);
+    ASSERT(m->custom_value && m->custom_value->type == asvJSONValue::INT && m->custom_value->num == 1); }
+  { asvJSON s; ASSERT(s.parse(std::string("{\"x\":{\"$customTag\":{\"name\":\"") + DT_OFF + "\",\"value\":\"v\"}}}"));
+    asvJSONValue* m0 = s.get("x"); ASSERT(m0 && m0->type == asvJSONValue::CUSTOM_TAG);
+    std::string js = s.serialize();
+    asvJSON b; ASSERT(b.parse(js));
+    asvJSONValue* m = b.get("x");
+    ASSERT(m && m->type == asvJSONValue::CUSTOM_TAG);
+    ASSERT(m->str_data == DT_OFF); }
+
+  // 5. Inference is PRESERVED outside marker slots: a plain string and a
+  //    "name" key that is NOT inside a $customTag payload still become DATETIME.
+  { asvJSON j; ASSERT(j.parse(std::string("{\"k\":\"") + DT + "\"}"));
+    asvJSONValue* m = j.get("k"); ASSERT(m && m->type == asvJSONValue::DATETIME); }
+  { asvJSON j; ASSERT(j.parse(std::string("{\"name\":\"") + DT + "\"}"));
+    asvJSONValue* m = j.get("name"); ASSERT(m && m->type == asvJSONValue::DATETIME); }
+  { asvJSON j; ASSERT(j.parse(std::string("{\"obj\":{\"name\":\"") + DT + "\",\"other\":2}}"));
+    asvJSONValue* o = j.get("obj"); ASSERT(o && o->type == asvJSONValue::OBJECT);
+    auto it = o->obj->find("name");
+    ASSERT(it != o->obj->end() && it->second->type == asvJSONValue::DATETIME); }
+
+  // 6. GOON end-to-end (the format that surfaced the defect): a REGEX whose
+  //    pattern is an offset datetime survives toGOON()->fromGOON().
+  { asvJSON s; ASSERT(s.putRegex("k", DT, "gi"));
+    std::string t = s.toGOON();
+    asvJSON b; ASSERT(b.fromGOON(t));
+    asvJSONValue* m = b.get("k");
+    ASSERT(m && m->type == asvJSONValue::REGEX);
+    ASSERT(std::string(b.getRegexPattern("k")) == DT);
+    ASSERT(std::string(b.getRegexOptions("k")) == "gi"); }
+
+  // 7. Every datetime shape the inference can fire on round-trips through the
+  //    core as a REGEX with the pattern text preserved EXACTLY (not re-rendered).
+  const char* dts[] = {
+    "2020-09-13T07:32:00Z", "2020-09-13T07:32:00+03:00", "2020-09-13T07:32:00-05:00",
+    "2020-09-13T07:32:00.123Z", "2020-09-13T07:32:00.1Z", "2020-09-13T07:32:00.123456Z",
+    "2020-09-13T07:32:00.000Z", "2020-09-13T07:32:00+0300", "2020-09-13T07:32:00+03",
+    "2020-09-13T07:32:00.5+05:30", "2020-02-29T00:00:00Z", "1970-01-01T00:00:00Z",
+  };
+  for (auto d : dts) {
+    asvJSON s; ASSERT(s.putRegex("k", d, "i"));
+    std::string js = s.serialize();
+    asvJSON b; ASSERT(b.parse(js));
+    asvJSONValue* m = b.get("k");
+    ASSERT(m && m->type == asvJSONValue::REGEX);
+    ASSERT(std::string(b.getRegexPattern("k")) == std::string(d));
+    ASSERT(std::string(b.getRegexOptions("k")) == "i");
+  }
+}
+
 TEST(testDateTimeSentinelGuard) {
   // Wave 76: timegm's (time_t)-1 FAILURE SENTINEL. tryParseDateTime used to
   // accept every grammatically valid ISO string and store whatever timegm
@@ -54262,6 +54358,7 @@ RUN(testDotenvKeyQuotingModel);
 RUN(testIniEscapeUnescapeModel);
 RUN(testJavaPropEscapeUnescapeModel);
 RUN(testToonScalarQuotingModel);
+RUN(testMarkerSlotDatetimeSuppression);
 RUN(testDateTimeSentinelGuard);
 RUN(testCppReaderEscapeSelfConsistency);
 RUN(testYamlDotFormFloats);
