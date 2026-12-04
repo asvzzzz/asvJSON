@@ -43622,6 +43622,70 @@ TEST(testJSONPathIdentityFlagFilters) {
 	}
 }
 
+TEST(testJSONPathSpecialTypes) {
+	// Axis 73: jsonpath.hpp has ZERO special-type handling, so a DATETIME/BINARY/
+	// OBJECTID/REGEX/TIMESTAMP/EXTENSION/CUSTOM_TAG node is opaque to the filter
+	// engine: it EXISTS (existence + truthy true) but jpDeepEqImpl falls through to
+	// false, so it never compares equal to anything (not even itself), never orders,
+	// has no length(), and the aggregate functions select nothing. Pin the model.
+	auto mk = [](const char* k) -> std::unique_ptr<asvJSONValue> {
+	  if (!strcmp(k, "dt")) return asvJSONValue::makeDateTime(1700000000, 123, 300);
+	  if (!strcmp(k, "bin")) return asvJSONValue::makeBinary(reinterpret_cast<const uint8_t*>("a\0b"), 3);
+	  if (!strcmp(k, "oid")) return asvJSONValue::makeObjectId(std::string_view("\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c", 12));
+	  if (!strcmp(k, "re")) return asvJSONValue::makeRegex("a|b", "i");
+	  if (!strcmp(k, "ts")) return asvJSONValue::makeTimestamp(1234567890);
+	  if (!strcmp(k, "ext")) return asvJSONValue::makeExtension(7, reinterpret_cast<const uint8_t*>("ABCD"), 4);
+	  auto n = std::make_unique<asvJSONValue>();
+	  n->type = asvJSONValue::CUSTOM_TAG; n->str_data = "mytag"; n->custom_value = asvJSONValue::makeInt(42);
+	  return n;
+	};
+	// {"a":[<special>]} so @ binds to the special node itself
+	auto host = [&](const char* k) {
+	  asvJSON j; auto o = asvJSONValue::makeObject(); auto arr = asvJSONValue::makeArray();
+	  arr->arr->push_back(mk(k));
+	  o->obj->insert_or_assign(std::string("a"), std::move(arr));
+	  j.setRoot(std::move(o)); return j;
+	};
+	const char* keys[] = { "dt", "bin", "oid", "re", "ts", "ext", "ct" };
+	for (auto k : keys) {
+	  // existence: the member is selected from the root object
+	  {
+	    asvJSON j; auto o = asvJSONValue::makeObject();
+	    o->obj->insert_or_assign(std::string(k), mk(k));
+	    j.setRoot(std::move(o));
+	    ASSERT(j.query(std::string(std::string("$.") + k)).size() == 1);
+	  }
+	  asvJSON d = host(k);
+	  ASSERT(d.query("$.a[?@ == @]").size() == 0);   // never equals itself
+	  ASSERT(d.query("$.a[?@ != @]").size() == 1);   // != is the negation
+	  ASSERT(d.query("$.a[?@ <= @]").size() == 0);   // <= falls back on eq -> false
+	  ASSERT(d.query("$.a[?@ >= @]").size() == 0);
+	  ASSERT(d.query("$.a[?@ < @]").size() == 0);
+	  ASSERT(d.query("$.a[?@ > @]").size() == 0);
+	  ASSERT(d.query("$.a[?@ == 42]").size() == 0);  // vs a number literal
+	  ASSERT(d.query("$.a[?@ != 42]").size() == 1);
+	  ASSERT(d.query("$.a[?@]").size() == 1);        // truthy (present, non-null)
+	  ASSERT(d.query("$.a[?count(@) == 1]").size() == 1);
+	  ASSERT(d.query("$.a[0].length()").size() == 0); // no length
+	  ASSERT(d.query("$.a[0].min()").size() == 0);    // aggregates need an array
+	}
+	// value() expands a special node to itself
+	{ asvJSON d = host("dt"); ASSERT(d.query("$.a[0].value()").size() == 1); }
+	// match/search expect a string; a special node -> no match
+	{ asvJSON d = host("dt"); ASSERT(d.query("$.a[?match(@, 'x')]").size() == 0); }
+	{ asvJSON d = host("bin"); ASSERT(d.query("$.a[?search(@, 'x')]").size() == 0); }
+	// two identical TIMESTAMP nodes: never equal in a filter, but both exist
+	{
+	  asvJSON j; auto o = asvJSONValue::makeObject(); auto arr = asvJSONValue::makeArray();
+	  arr->arr->push_back(asvJSONValue::makeTimestamp(5));
+	  arr->arr->push_back(asvJSONValue::makeTimestamp(5));
+	  o->obj->insert_or_assign(std::string("a"), std::move(arr));
+	  j.setRoot(std::move(o));
+	  ASSERT(j.query("$.a[?@ == @]").size() == 0);
+	  ASSERT(j.query("$.a[*]").size() == 2);
+	}
+}
+
 TEST(testJSONPathFilterDifferential) {
 	asvJSON doc;
 	ASSERT(doc.parse(std::string_view(R"([{"obj":{"x":"y"},"arr":[2,3]}])")));
@@ -51786,6 +51850,7 @@ RUN(testSchemaJsonPointerRefs);
 	RUN(testJSONPathSpecFixes);
 	RUN(testJSONPathSpecMatrix);
 	RUN(testJSONPathIdentityFlagFilters);
+	RUN(testJSONPathSpecialTypes);
 	RUN(testJSONPathFilterDifferential);
 	RUN(testSetTransportMatrix);
 	RUN(testADEEncoderMatrix);
