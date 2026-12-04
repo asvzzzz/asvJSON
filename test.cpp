@@ -3946,6 +3946,103 @@ TEST(testCustomTagTextTransport) {
 	}
 }
 
+TEST(testIdentityFlagTransportBinary) {
+	// Axis 64: identity flags (raw_number / yaml_set / is_float32) through the binary
+	// formats + protobuf + JSON Lines. Companion to axis 62 (special types through
+	// protobuf/JSONLines) and the text-flag axes 17/19/25. The binary encoders write a
+	// raw_number STRING as plain text and a yaml_set OBJECT as a plain member map (the
+	// flag is lost); is_float32 survives only in msgpack/cbor/ubjson. JSON Lines rides
+	// the literal/envelope through core serialize+parse, so raw_number and yaml_set are
+	// RESTORED (is_float32 is not identity-bearing and has no JSON spelling, so it drops).
+	using TV = asvJSONValue::Type;
+	auto buildRaw = [](){ asvJSON j; j.parse("{\"k\":18446744073709551615}"); return j; };
+	auto buildSet = [](){ asvJSON j; j.parse("{\"k\":{\"$set\":[\"a\",\"b\"]}}"); return j; };
+	auto buildF32 = [](){
+	  asvJSON j; j.setRoot(asvJSONValue::makeObject());
+	  auto d = asvJSONValue::makeDouble(1.5); if (d) d->is_float32 = true;
+	  j.getRoot()->obj->emplace(std::string("k"), std::move(d)); return j; };
+	// source-side flag sanity
+	{ asvJSON s = buildRaw(); auto* n = s.getRoot()->get("k");
+	  ASSERT(n && n->type == TV::STRING && n->raw_number); }
+	{ asvJSON s = buildSet(); auto* n = s.getRoot()->get("k");
+	  ASSERT(n && n->type == TV::OBJECT && n->yaml_set); }
+	{ asvJSON s = buildF32(); auto* n = s.getRoot()->get("k");
+	  ASSERT(n && n->type == TV::DOUBLE && n->is_float32); }
+
+	// raw_number STRING: every binary/protobuf format drops the flag (plain text);
+	// JSON Lines restores it (the bare out-of-range literal rides through parse).
+	#define RAW_BIN(ENC, DEC) do { \
+	  asvJSON src = buildRaw(); std::vector<uint8_t> b = src.ENC(); \
+	  asvJSON out; ASSERT(out.DEC(b.data(), b.size())); \
+	  auto* n = out.getRoot()->get("k"); \
+	  ASSERT(n && n->type == TV::STRING && !n->raw_number); } while (0)
+	RAW_BIN(toMessagePack, fromMessagePack);
+	RAW_BIN(toCBOR, fromCBOR);
+	RAW_BIN(toUBJSON, fromUBJSON);
+	RAW_BIN(toBSON, fromBSON);
+	RAW_BIN(toProtobuf, fromProtobuf);
+	#undef RAW_BIN
+	{ asvJSON src = buildRaw(); std::string b = src.toBencode();
+	  asvJSON out; ASSERT(out.fromBencode(b)); auto* n = out.getRoot()->get("k");
+	  ASSERT(n && n->type == TV::STRING && !n->raw_number); }
+	{ asvJSON src = buildRaw(); std::string b = src.toProtobufText();
+	  asvJSON out; ASSERT(out.fromProtobufText(b)); auto* n = out.getRoot()->get("k");
+	  ASSERT(n && n->type == TV::STRING && !n->raw_number); }
+	{ asvJSON src = buildRaw(); std::string b = src.toJSONLines();
+	  asvJSON out; ASSERT(out.fromJSONLines(b));
+	  auto* n = out.getRoot()->get((size_t)0)->get("k");
+	  ASSERT(n && n->type == TV::STRING && n->raw_number); }
+
+	// yaml_set OBJECT: every binary/protobuf format writes the plain member map (flag
+	// lost, names kept); JSON Lines restores the flag via the $set envelope.
+	#define SET_BIN(ENC, DEC) do { \
+	  asvJSON src = buildSet(); std::vector<uint8_t> b = src.ENC(); \
+	  asvJSON out; ASSERT(out.DEC(b.data(), b.size())); \
+	  auto* n = out.getRoot()->get("k"); \
+	  ASSERT(n && n->type == TV::OBJECT && !n->yaml_set && n->get("a") && n->get("b")); } while (0)
+	SET_BIN(toMessagePack, fromMessagePack);
+	SET_BIN(toCBOR, fromCBOR);
+	SET_BIN(toUBJSON, fromUBJSON);
+	SET_BIN(toBSON, fromBSON);
+	SET_BIN(toProtobuf, fromProtobuf);
+	#undef SET_BIN
+	{ asvJSON src = buildSet(); std::string b = src.toBencode();
+	  asvJSON out; ASSERT(out.fromBencode(b)); auto* n = out.getRoot()->get("k");
+	  ASSERT(n && n->type == TV::OBJECT && !n->yaml_set); }
+	{ asvJSON src = buildSet(); std::string b = src.toProtobufText();
+	  asvJSON out; ASSERT(out.fromProtobufText(b)); auto* n = out.getRoot()->get("k");
+	  ASSERT(n && n->type == TV::OBJECT && !n->yaml_set); }
+	{ asvJSON src = buildSet(); std::string b = src.toJSONLines();
+	  asvJSON out; ASSERT(out.fromJSONLines(b));
+	  auto* n = out.getRoot()->get((size_t)0)->get("k");
+	  ASSERT(n && n->type == TV::OBJECT && n->yaml_set); }
+
+	// is_float32 DOUBLE: msgpack/cbor/ubjson keep the flag; bson/protobuf/proto-text
+	// drop it (value kept); bencode has no number type (decodes STRING); JSON Lines
+	// drops it (no JSON spelling for the flag, value kept).
+	#define F32_BIN(ENC, DEC, KEEP) do { \
+	  asvJSON src = buildF32(); std::vector<uint8_t> b = src.ENC(); \
+	  asvJSON out; ASSERT(out.DEC(b.data(), b.size())); \
+	  auto* n = out.getRoot()->get("k"); \
+	  ASSERT(n && n->type == TV::DOUBLE && n->dbl == 1.5 && n->is_float32 == (KEEP)); } while (0)
+	F32_BIN(toMessagePack, fromMessagePack, true);
+	F32_BIN(toCBOR, fromCBOR, true);
+	F32_BIN(toUBJSON, fromUBJSON, true);
+	F32_BIN(toBSON, fromBSON, false);
+	F32_BIN(toProtobuf, fromProtobuf, false);
+	#undef F32_BIN
+	{ asvJSON src = buildF32(); std::string b = src.toBencode();
+	  asvJSON out; ASSERT(out.fromBencode(b)); auto* n = out.getRoot()->get("k");
+	  ASSERT(n && n->type == TV::STRING); }
+	{ asvJSON src = buildF32(); std::string b = src.toProtobufText();
+	  asvJSON out; ASSERT(out.fromProtobufText(b)); auto* n = out.getRoot()->get("k");
+	  ASSERT(n && n->type == TV::DOUBLE && !n->is_float32); }
+	{ asvJSON src = buildF32(); std::string b = src.toJSONLines();
+	  asvJSON out; ASSERT(out.fromJSONLines(b));
+	  auto* n = out.getRoot()->get((size_t)0)->get("k");
+	  ASSERT(n && n->type == TV::DOUBLE && !n->is_float32); }
+}
+
 TEST(testSchemaSpecialTypeValidation) {
 	// Axis 63: special types through SchemaValidator. draft-07 knows 7 JSON types;
 	// asvJSON++ extends the value model with 7 extra types. checkSingleType
@@ -50513,6 +50610,7 @@ int main() {
 	RUN(testDateTimeTimestampTextTransport);
 	RUN(testSpecialTypeTextTransportMatrix);
 	RUN(testCustomTagTextTransport);
+	RUN(testIdentityFlagTransportBinary);
 	RUN(testSchemaSpecialTypeValidation);
 	RUN(testProtobufJsonLinesSpecialTypes);
 	RUN(testValuesEqualAgreesWithOperatorEqual);
