@@ -4043,6 +4043,60 @@ TEST(testIdentityFlagTransportBinary) {
 	  ASSERT(n && n->type == TV::DOUBLE && !n->is_float32); }
 }
 
+TEST(testSchemaRefResolution) {
+	// Axis 65: SchemaValidator local $ref resolution. draft-07 $ref is local-only
+	// and follows RFC 6901: an OBJECT maps a reference token to a member, an ARRAY
+	// indexes it. Token decode order is percent-decode THEN ~0/~1. Array indices
+	// follow the ABNF (digits only, no leading zeros). $ref REPLACES all sibling
+	// keywords of its schema object. A boolean target resolves; a bare-data target
+	// and a dangling ref are malformed-schema (shapeFailed), and a self/mutual
+	// cycle matches nothing (not a shape error). Pin every branch.
+	auto run = [](const char* schemaText, const char* instText, std::string& err) {
+	  asvJSON s, v;
+	  if (!s.parse(schemaText) || !v.parse(instText)) { err = "parse"; return false; }
+	  SchemaValidator sv; return sv.validate(v.getRoot(), s.getRoot(), err); };
+	std::string err;
+	// pointer into definitions resolves and applies the subschema.
+	ASSERT(run(R"J({"definitions":{"pos":{"type":"integer"}},"$ref":"#/definitions/pos"})J", "5", err));
+	ASSERT(!run(R"J({"definitions":{"pos":{"type":"integer"}},"$ref":"#/definitions/pos"})J", "\"x\"", err));
+	// "#" whole-schema identity ref is a self-cycle -> matches nothing (not shapeFailed).
+	ASSERT(!run(R"J({"$ref":"#"})J", "5", err));
+	ASSERT(err.find("Circular") != std::string::npos);
+	// $ref replaces siblings: minLength:99 next to the $ref is IGNORED.
+	ASSERT(run(R"J({"definitions":{"s":{"type":"string"}},"$ref":"#/definitions/s","minLength":99})J", "\"hi\"", err));
+	// token decode: percent-decode THEN ~0/~1.
+	ASSERT(run(R"J({"definitions":{"a b":{"type":"integer"}},"$ref":"#/definitions/a%20b"})J", "7", err));
+	ASSERT(run(R"J({"definitions":{"a/b":{"type":"integer"}},"$ref":"#/definitions/a~1b"})J", "7", err));
+	ASSERT(run(R"J({"definitions":{"a~b":{"type":"integer"}},"$ref":"#/definitions/a~0b"})J", "7", err));
+	// order proof: "%7E1" percent-decodes to "~1", which then decodes to "/".
+	ASSERT(run(R"J({"definitions":{"a/b":{"type":"integer"}},"$ref":"#/definitions/a%7E1b"})J", "7", err));
+	// array-index ABNF: /0 resolves; leading-zero, negative and out-of-range dangle.
+	ASSERT(run(R"J({"allOf":[{"type":"integer"}],"$ref":"#/allOf/0"})J", "5", err));
+	ASSERT(!run(R"J({"allOf":[{"type":"integer"}],"$ref":"#/allOf/01"})J", "5", err));
+	ASSERT(err.find("Unresolved") != std::string::npos);
+	ASSERT(!run(R"J({"allOf":[{"type":"integer"}],"$ref":"#/allOf/-1"})J", "5", err));
+	ASSERT(!run(R"J({"allOf":[{"type":"integer"}],"$ref":"#/allOf/1"})J", "5", err));
+	// boolean-schema target: true accepts, false rejects.
+	ASSERT(run(R"J({"definitions":{"yes":true},"$ref":"#/definitions/yes"})J", "5", err));
+	ASSERT(!run(R"J({"definitions":{"no":false},"$ref":"#/definitions/no"})J", "5", err));
+	// bare-data target (a string) is a malformed schema, not a verdict.
+	ASSERT(!run(R"J({"definitions":{"x":"bar"},"$ref":"#/definitions/x"})J", "5", err));
+	ASSERT(err.find("does not resolve to a schema") != std::string::npos);
+	// dangling ref and non-string $ref are shape errors.
+	ASSERT(!run(R"J({"$ref":"#/definitions/nope"})J", "5", err));
+	ASSERT(err.find("Unresolved $ref") != std::string::npos);
+	ASSERT(!run(R"J({"$ref":5})J", "5", err));
+	ASSERT(err.find("must be a string") != std::string::npos);
+	// mutual cycle a->b->a matches nothing.
+	ASSERT(!run(R"J({"$ref":"#/definitions/a","definitions":{"a":{"$ref":"#/definitions/b"},"b":{"$ref":"#/definitions/a"}}})J", "5", err));
+	ASSERT(err.find("Circular") != std::string::npos);
+	// a recursive $ref that makes progress (items recursion) validates.
+	ASSERT(run(R"J({"type":"array","items":{"anyOf":[{"type":"integer"},{"$ref":"#"}]}})J", "[1,[2,[3]]]", err));
+	ASSERT(!run(R"J({"type":"array","items":{"anyOf":[{"type":"integer"},{"$ref":"#"}]}})J", "[1,[\"x\"]]", err));
+	// empty-key pointer "#/" resolves to the object key "".
+	ASSERT(run(R"J({"":{"type":"integer"},"$ref":"#/"})J", "5", err));
+}
+
 TEST(testSchemaSpecialTypeValidation) {
 	// Axis 63: special types through SchemaValidator. draft-07 knows 7 JSON types;
 	// asvJSON++ extends the value model with 7 extra types. checkSingleType
@@ -50611,6 +50665,7 @@ int main() {
 	RUN(testSpecialTypeTextTransportMatrix);
 	RUN(testCustomTagTextTransport);
 	RUN(testIdentityFlagTransportBinary);
+	RUN(testSchemaRefResolution);
 	RUN(testSchemaSpecialTypeValidation);
 	RUN(testProtobufJsonLinesSpecialTypes);
 	RUN(testValuesEqualAgreesWithOperatorEqual);
