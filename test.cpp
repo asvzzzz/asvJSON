@@ -28578,6 +28578,75 @@ TEST(testXmlPinPredicateMirror) {
   ASSERT(asvJSONInternal::xmlNeedsStringType("1e999", false) == false);
 }
 
+TEST(testObjectIdHexInverse) {
+  // fmtObjectIdHexVal (12 raw bytes -> 24 lowercase hex) and the core parse()
+  // $oid envelope recognition (exactly 24 hex digits, sole key -> 12 raw bytes)
+  // are an inverse pair (probe sw202: 0 fails). The wave-79 strictness rule: a
+  // non-hex / wrong-length $oid string stays a plain OBJECT byte-exact.
+  auto roundTrip = [](const std::string& raw, std::string& got) -> bool {
+    std::string hex; asvJSONInternal::fmtObjectIdHexVal(raw, hex);
+    if (hex.size() != 24) return false;
+    for (char c : hex) if (!((c>='0'&&c<='9')||(c>='a'&&c<='f'))) return false; // always lowercase
+    asvJSON j; std::string doc = "{\"$oid\":\"" + hex + "\"}";
+    if (!j.parse(doc)) return false;
+    auto* r = j.getRoot();
+    if (!r || r->type != asvJSONValue::OBJECTID) return false;
+    got = r->str_data;
+    // byte fixed point: serialize -> re-parse restores the same OBJECTID
+    asvJSON j2; if (!j2.parse(j.serialize())) return false;
+    auto* r2 = j2.getRoot();
+    return r2 && r2->type == asvJSONValue::OBJECTID && r2->str_data == raw;
+  };
+  const char* fixed[] = {
+    "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
+    "\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff",
+    "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b",
+    "\xde\xad\xbe\xef\xde\xad\xbe\xef\xde\xad\xbe\xef",
+  };
+  for (auto f : fixed) {
+    std::string raw(f, 12), got;
+    ASSERT(roundTrip(raw, got));
+    ASSERT(got == raw);
+  }
+  std::mt19937_64 rng(202);
+  for (int it = 0; it < 20000; it++) {
+    std::string raw(12, '\0');
+    uint64_t a = rng(), b = rng();
+    for (int k = 0; k < 8; k++) raw[k] = (char)((a >> (8*k)) & 0xFF);
+    for (int k = 0; k < 4; k++) raw[8+k] = (char)((b >> (8*k)) & 0xFF);
+    std::string got;
+    ASSERT(roundTrip(raw, got));
+    ASSERT(got == raw);
+  }
+  // strictness: a non-hex or wrong-length $oid string stays a plain 1-key OBJECT
+  const char* badHex[] = {
+    "NNNNNNNNNNNNNNNNNNNNNNNN", "++++++++++++++++++++++++",
+    "00000000000000000000000", "0000000000000000000000000",
+    "00000000000000000000000g", "000000000000000000000 00", "", "zz",
+  };
+  for (auto h : badHex) {
+    std::string doc = std::string("{\"$oid\":\"") + h + "\"}";
+    asvJSON j; ASSERT(j.parse(doc));
+    auto* r = j.getRoot();
+    ASSERT(r && r->type == asvJSONValue::OBJECT && r->obj && r->obj->size() == 1);
+    asvJSON j2; ASSERT(j2.parse(j.serialize()));
+    auto* r2 = j2.getRoot();
+    ASSERT(r2 && r2->type == asvJSONValue::OBJECT);
+  }
+  // uppercase hex decodes (lenient) to the same bytes as lowercase
+  for (int it = 0; it < 2000; it++) {
+    std::string raw(12, '\0');
+    uint64_t a = rng(), b = rng();
+    for (int k = 0; k < 8; k++) raw[k] = (char)((a >> (8*k)) & 0xFF);
+    for (int k = 0; k < 4; k++) raw[8+k] = (char)((b >> (8*k)) & 0xFF);
+    std::string lo; asvJSONInternal::fmtObjectIdHexVal(raw, lo);
+    std::string up = lo; for (auto& c : up) if (c >= 'a' && c <= 'f') c = c - 'a' + 'A';
+    asvJSON j; ASSERT(j.parse(std::string("{\"$oid\":\"") + up + "\"}"));
+    auto* r = j.getRoot();
+    ASSERT(r && r->type == asvJSONValue::OBJECTID && r->str_data == raw);
+  }
+}
+
 TEST(testDateTimeSentinelGuard) {
   // Wave 76: timegm's (time_t)-1 FAILURE SENTINEL. tryParseDateTime used to
   // accept every grammatically valid ISO string and store whatever timegm
@@ -52395,6 +52464,7 @@ RUN(testJsonEscapeUnescapeInverse);
 RUN(testPlistEntityEscapeInverse);
 RUN(testJsonPointerEscapeInverse);
 RUN(testXmlPinPredicateMirror);
+RUN(testObjectIdHexInverse);
 RUN(testDateTimeSentinelGuard);
 RUN(testCppReaderEscapeSelfConsistency);
 RUN(testYamlDotFormFloats);
