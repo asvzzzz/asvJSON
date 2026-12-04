@@ -38527,6 +38527,57 @@ TEST(testDoubleLiteralIdentity) {
 	}
 }
 
+TEST(testCountSigDigitsModel) {
+	// Wave 63's mantissa-counting guard (asvJSONValue::countSigDigits) decides
+	// DOUBLE vs raw_number STRING. It had two bug classes (exponent digits,
+	// leading pad zeros). This pins the function directly against a fixed table
+	// of hand-computed significant-digit spans, then ties the guard to its
+	// purpose through parse().
+	struct Row { const char* lit; size_t want; };
+	const Row rows[] = {
+		// all-zero mantissa -> exactly one significant digit
+		{"0", 1}, {"0.0", 1}, {"0.000", 1}, {"000", 1}, {"0e9", 1},
+		{"-0", 1}, {"+0.0", 1}, {"-.000", 1},
+		// trailing zeros after the last nonzero are NOT significant
+		{"100", 1}, {"1000000", 1}, {"1010", 3},
+		// interior zeros between first and last nonzero ARE significant
+		{"1001", 4}, {"1000001", 7}, {"0.01020", 3},
+		// leading pad zeros are NOT significant (the wave-63 leading-zero bug)
+		{"0.0100", 1}, {"000123", 3}, {"0.000123", 3},
+		{"0.000000000000000001", 1}, {"0.000000000000000000000001", 1},
+		// the exponent digits are NEVER counted (the wave-63 exponent bug)
+		{"1e5", 1}, {"1.5e-3", 2}, {"1.500e3", 2}, {"1.23e999999999", 3},
+		{"5e-324", 1},
+		// DBL_MAX's shortest repr: 17 mantissa digits, exponent ignored
+		{"1.7976931348623157e+308", 17}, {"1.7976931348623157E+308", 17},
+		{"1.7976931348623157", 17}, {"12345678901234567", 17},
+		{"1234567890123456", 16}, {"1234567890123456789", 19},
+		{"0.42857142857142855", 17}, {"0.428571428571428554", 18},
+		{"0.100000000000000001", 18}, {"9000000000000000000000009", 25},
+		// degenerate / non-numeric spellings never crash, fall back to 1
+		{"e5", 1}, {".5", 1}, {"5.", 1}, {"+.0", 1}, {"abc", 1},
+		{"", 1}, {"-", 1}, {"--1", 1}, {"+-1", 1},
+		// stray non-digit bytes are skipped, digits still span
+		{"1.2.3", 3}, {"12e3e4", 2},
+	};
+	for (const Row& r : rows) {
+		size_t got = asvJSONValue::countSigDigits(r.lit, std::string(r.lit).size());
+		ASSERT_MSG(got == r.want, std::string(r.lit) + " -> " + std::to_string(got));
+	}
+	// The guard's purpose: <=17 mantissa digits stay DOUBLE, >17 stay raw STRING.
+	{
+		asvJSON j;
+		ASSERT(j.parse("{\"a\":1.7976931348623157e+308,\"b\":0.42857142857142855,"
+		              "\"c\":0.428571428571428554,\"d\":0.000123}"));
+		ASSERT(j.getRoot()->get("a")->type == asvJSONValue::DOUBLE); // 17, exponent ignored
+		ASSERT(j.getRoot()->get("b")->type == asvJSONValue::DOUBLE); // 17
+		auto* c = j.getRoot()->get("c");
+		ASSERT(c->type == asvJSONValue::STRING);                     // 18 -> raw
+		ASSERT(c->raw_number);
+		ASSERT(j.getRoot()->get("d")->type == asvJSONValue::DOUBLE); // 3, pad zeros ignored
+	}
+}
+
 TEST(testADERawNumberRoundTrip) {
   // An INCONVERTIBLE high-precision decimal (> MAX_DOUBLE_SIG_DIGITS = 17
   // mantissa digits) is stored as a raw_number string by the JSON parser and
@@ -52184,6 +52235,7 @@ RUN(testPlistAuditRegressions);
 	RUN(testADEAnchors);
 	RUN(testADERawNumberRoundTrip);
 	RUN(testDoubleLiteralIdentity);
+	RUN(testCountSigDigitsModel);
 	RUN(testADECommentPrefixStrings);
 RUN(testADEBlockScalarKeepChomping);
 
