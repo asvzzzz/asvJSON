@@ -29951,6 +29951,179 @@ TEST(testDotenvKeyQuotingModel) {
   }
 }
 
+TEST(testIniEscapeUnescapeModel) {
+  // The INI escape/unescape inverse-pair + needsQuotes model (formats/ini.hpp):
+  // iniNeedsQuotes forces a value through iniEscape when it holds a space, tab,
+  // ; # = : " ' \, LF, CR, NUL, BEL, BS, any other C0 control or DEL; iniEscape is
+  // the exact inverse of iniUnescape (\n \t \r \0 \a \b \\ \" \' \; \# \= \: plus
+  // \xNN for every remaining C0/DEL byte, uppercase hex); iniEscapeKey passes
+  // [A-Za-z0-9_-] through, writes '.' as \. and '\' as \\ and hex-escapes
+  // everything else, and is the exact inverse of iniUnescapeSectionKey (\xNN first,
+  // then a generic backslash-escape). The model is pinned over every byte + a
+  // hostile table + random against independent models, the two inverse properties
+  // iniUnescape(iniEscape(s))==s and iniUnescapeSectionKey(iniEscapeKey(s))==s are
+  // checked, and the end-to-end invariant is that a valid-UTF-8 value survives
+  // toINI()->fromINI() with its text preserved (the documented exception is a
+  // full-ISO offset date-time, re-typed as DATETIME with identical text).
+  auto mHexVal = [](char c) {
+    if (c>='0'&&c<='9') return c-'0';
+    if (c>='a'&&c<='f') return c-'a'+10;
+    if (c>='A'&&c<='F') return c-'A'+10;
+    return -1;
+  };
+  auto mNeedsQuotes = [](std::string_view sv) {
+    for (char c : sv)
+      if (c==' '||c=='\t'||c==';'||c=='#'||c=='='||c==':'||c=='"'||c=='\''||c=='\\'||
+          c=='\n'||c=='\r'||c=='\0'||c=='\a'||c=='\b'||
+          (unsigned char)c<0x20||(unsigned char)c==0x7F) return true;
+    return false;
+  };
+  auto mEscape = [](std::string_view s) {
+    static const char* kHex = "0123456789ABCDEF";
+    std::string out;
+    for (char c : s) {
+      switch (c) {
+        case '\n': out += "\\n"; break;
+        case '\t': out += "\\t"; break;
+        case '\r': out += "\\r"; break;
+        case '\0': out += "\\0"; break;
+        case '\a': out += "\\a"; break;
+        case '\b': out += "\\b"; break;
+        case '\\': out += "\\\\"; break;
+        case '"': out += "\\\""; break;
+        case '\'': out += "\\'"; break;
+        case ';': out += "\\;"; break;
+        case '#': out += "\\#"; break;
+        case '=': out += "\\="; break;
+        case ':': out += "\\:"; break;
+        default:
+          if ((unsigned char)c < 0x20 || (unsigned char)c == 0x7F) {
+            out += "\\x"; out += kHex[(unsigned char)c >> 4]; out += kHex[(unsigned char)c & 0x0F];
+          } else out += c;
+      }
+    }
+    return out;
+  };
+  auto mUnescape = [&](std::string_view s) {
+    std::string out;
+    for (size_t i = 0; i < s.size(); i++) {
+      if (s[i]=='\\' && i+1<s.size()) {
+        if (s[i+1]=='x' && i+3<s.size() && mHexVal(s[i+2])>=0 && mHexVal(s[i+3])>=0) {
+          out += (char)((mHexVal(s[i+2])<<4)|mHexVal(s[i+3])); i += 3; continue;
+        }
+        switch (s[i+1]) {
+          case 'n': out+='\n'; i++; break;
+          case 't': out+='\t'; i++; break;
+          case 'r': out+='\r'; i++; break;
+          case '0': out+='\0'; i++; break;
+          case 'a': out+='\a'; i++; break;
+          case 'b': out+='\b'; i++; break;
+          case '\\': out+='\\'; i++; break;
+          case '\"': out+='\"'; i++; break;
+          case '\'': out+='\''; i++; break;
+          case ';': out+=';'; i++; break;
+          case '#': out+='#'; i++; break;
+          case '=': out+='='; i++; break;
+          case ':': out+=':'; i++; break;
+          default: out += s[i]; break;
+        }
+      } else out += s[i];
+    }
+    return out;
+  };
+  auto mEscapeKey = [](std::string_view s) {
+    static const char* kHex = "0123456789ABCDEF";
+    std::string out;
+    for (unsigned char c : s) {
+      if ((c>='A'&&c<='Z')||(c>='a'&&c<='z')||(c>='0'&&c<='9')||c=='_'||c=='-') out += (char)c;
+      else if (c=='.') out += "\\.";
+      else if (c=='\\') out += "\\\\";
+      else { out += "\\x"; out += kHex[c>>4]; out += kHex[c&0x0F]; }
+    }
+    return out;
+  };
+  auto mUnescapeSectionKey = [&](std::string_view s) {
+    std::string out;
+    for (size_t i = 0; i < s.size(); i++) {
+      if (s[i]=='\\' && i+1<s.size()) {
+        if (s[i+1]=='x' && i+3<s.size() && mHexVal(s[i+2])>=0 && mHexVal(s[i+3])>=0) {
+          out += (char)((mHexVal(s[i+2])<<4)|mHexVal(s[i+3])); i += 3; continue;
+        }
+        out += s[i+1]; i++;
+      } else out += s[i];
+    }
+    return out;
+  };
+  auto jsonEsc = [](std::string_view s) {
+    std::string o;
+    for (unsigned char c : s) {
+      if (c=='"'||c=='\\'){o+='\\';o+=(char)c;}
+      else if(c=='\n')o+="\\n"; else if(c=='\t')o+="\\t"; else if(c=='\r')o+="\\r";
+      else if(c=='\b')o+="\\b"; else if(c=='\f')o+="\\f";
+      else if(c<0x20){char b[8];snprintf(b,sizeof b,"\\u%04x",c);o+=b;}
+      else o+=(char)c;
+    }
+    return o;
+  };
+  auto valRT = [&](std::string_view sv) {
+    if (!isValidUTF8(reinterpret_cast<const uint8_t*>(sv.data()), sv.size())) return true;
+    std::string s(sv);
+    asvJSON src; if (!src.parse("{\"k\":\"" + jsonEsc(s) + "\"}")) return false;
+    std::string t; try { t = src.toINI(); } catch (...) { return false; }
+    asvJSON back; if (!back.fromINI(t)) return false;
+    asvJSONValue* m = back.get("k");
+    if (!m) return false;
+    if (m->type == asvJSONValue::STRING) return m->getStringView() == s;
+    if (m->type == asvJSONValue::DATETIME) { // documented full-ISO offset re-type, text preserved
+      std::string r; fmtDateTimeVal(m->timestamp, m->datetime_ms, r, m->tz_offset_min);
+      return r == s;
+    }
+    return false;
+  };
+  auto check = [&](std::string_view s) {
+    ASSERT(asvJSONInternal::iniNeedsQuotes(s) == mNeedsQuotes(s));
+    ASSERT_EQ(asvJSONInternal::iniEscape(s), mEscape(s));
+    ASSERT_EQ(asvJSONInternal::iniUnescape(s), mUnescape(s));
+    ASSERT_EQ(asvJSONInternal::iniEscapeKey(s), mEscapeKey(s));
+    ASSERT_EQ(asvJSONInternal::iniUnescapeSectionKey(s), mUnescapeSectionKey(s));
+    ASSERT_EQ(asvJSONInternal::iniUnescape(asvJSONInternal::iniEscape(s)), std::string(s));
+    ASSERT_EQ(asvJSONInternal::iniUnescapeSectionKey(asvJSONInternal::iniEscapeKey(s)), std::string(s));
+    ASSERT(valRT(s));
+  };
+  for (int i = 0; i < 256; i++) { char c = (char)i; check(std::string_view(&c, 1)); }
+  const char* fixed[] = {
+    "", "a", "abc", "KEY", "key_name", "key-name", "key.name", "a.b.c", "a\\b",
+    "hello world", " leading", "trailing ", "a\tb", "a\nb", "a\rb", "a\x01" "b", "a\x7f" "b",
+    "a=b", "a#b", "a;b", "a:b", "a\"b", "a'b", "a:b:c", "a=b=c",
+    "123", "true", "false", "null", "NULL", "_", "1.5", "0x10", "007", "+5", ".5",
+    "2020-09-13T07:32:00Z", "1979-05-27T07:32:00Z", "2020-09-13", "07:32:00",
+    "nan", "inf", "-inf", "ключ", "ключ поле", "aé",
+    "\\x41", "\\x41b", "x41", "\\", "\\\\", "\\n", "\\t", "\\0", "\\a", "\\b",
+    "\\;", "\\#", "\\=", "\\:", "\\q", "a\\.b", "[a]", "[[a]]",
+    "9223372036854775808", "0.428571428571428554", "  ", "\t", "#c", "=v", "'q", "\"d",
+  };
+  for (auto s : fixed) check(std::string_view(s));
+  { const char n1[] = {'a', 0, 'b'}; check(std::string_view(n1, 3)); }
+  { const char n2[] = {0}; check(std::string_view(n2, 1)); }
+  std::mt19937_64 rng(216);
+  const unsigned char vocab[] = {
+    'a','b','_','.','0','1','9',' ','=','#',':',';','"','\'','\\','\t','\n',0x01,0x7F,'\\','x','A','B','C',0x00
+  };
+  const int VN = (int)sizeof(vocab);
+  for (int it = 0; it < 30000; it++) {
+    int len = (int)(rng() % 10);
+    std::string s;
+    for (int j = 0; j < len; j++) s += (char)vocab[rng() % VN];
+    check(std::string_view(s));
+  }
+  for (int it = 0; it < 20000; it++) {
+    int len = (int)(rng() % 8);
+    std::string s;
+    for (int j = 0; j < len; j++) s += (char)(rng() & 0xFF);
+    check(std::string_view(s));
+  }
+}
+
 TEST(testDateTimeSentinelGuard) {
   // Wave 76: timegm's (time_t)-1 FAILURE SENTINEL. tryParseDateTime used to
   // accept every grammatically valid ISO string and store whatever timegm
@@ -53782,6 +53955,7 @@ RUN(testTomlEscapeKeyModel);
 RUN(testCsvEscapeInjectionModel);
 RUN(testCsvTypeDetectModel);
 RUN(testDotenvKeyQuotingModel);
+RUN(testIniEscapeUnescapeModel);
 RUN(testDateTimeSentinelGuard);
 RUN(testCppReaderEscapeSelfConsistency);
 RUN(testYamlDotFormFloats);
