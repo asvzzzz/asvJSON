@@ -29386,6 +29386,132 @@ TEST(testCppNameSanitizerModel) {
   }
 }
 
+TEST(testYamlScalarQuotingModel) {
+  // The YAML scalar-quoting model (detail/escape.hpp): yamlNeedsQuotes decides
+  // whether a STRING must be quoted so it round-trips as a string (empty, leading
+  // space/tab, control/DEL bytes, the null/bool/yes-no keywords, numeric-looking
+  // text, the document/indicator markers, any flow/metadata indicator, a leading
+  // "-digits", or any inner whitespace); yamlQuote single-quotes (doubling "'"),
+  // yamlDQuote double-quotes (escaping controls as \xNN), yamlQuoteKey picks the
+  // double form only when a control/DEL byte is present. The model is pinned over
+  // every byte + a hostile table + random, and the end-to-end invariant is that a
+  // valid-UTF-8 string survives toYAML()->fromYAML() unchanged.
+  //
+  // Regression (probe sw211): a multi-line string is emitted as a literal block
+  // scalar; when its content started with '&' and contained '|'/'>'/'{' the anchor
+  // pre-scan misread the BODY line as an anchor + block header and the document
+  // died "unexpected content after block scalar header". The pre-scan now skips
+  // block-scalar body lines, so these round-trip.
+  auto mNeeds = [](std::string_view s) {
+    if (s.empty()) return true;
+    if (s[0] == ' ' || s[0] == '\t') return true;
+    for (unsigned char c : s) if (c < 0x20 || c == 0x7F) return true;
+    static const char* kw[] = {"null","NULL","Null","true","TRUE","True","false","FALSE","False",
+      "yes","YES","Yes","no","NO","No","on","ON","On","off","OFF","Off","y","Y","n","N"};
+    for (auto k : kw) if (s == k) return true;
+    if (asvJSONInternal::yamlLooksNumeric(s)) return true;
+    if (s == "---" || s == "..." || s == "-" || s == "?") return true;
+    if (s == "~" || s == ".nan" || s == ".NaN" || s == ".NAN" || s == ".inf" || s == ".Inf" ||
+        s == ".INF" || s == "+.inf" || s == "-.inf" || s == "Infinity" || s == "+Infinity" ||
+        s == "-Infinity" || s == "NaN") return true;
+    for (auto c : s)
+      if (c==':'||c=='#'||c=='{'||c=='}'||c=='['||c==']'||c==','||c=='&'||c=='*'||c=='!'||
+          c=='|'||c=='>'||c=='\''||c=='"'||c=='%'||c=='@'||c=='`') return true;
+    if (s[0] == '-' && s.size() > 1) {
+      bool allNum = true;
+      for (size_t i = 1; i < s.size(); i++) if (s[i] < '0' || s[i] > '9') { allNum = false; break; }
+      if (allNum) return true;
+    }
+    for (auto c : s) if (c == ' ' || c == '\t' || c == '\n' || c == '\r') return true;
+    return false;
+  };
+  auto mQuote = [](std::string_view s) {
+    std::string o = "'";
+    for (char c : s) { if (c == '\'') o += "''"; else o += c; }
+    o += "'"; return o;
+  };
+  auto mDQuote = [](std::string_view s) {
+    std::string o = "\"";
+    for (char c : s) {
+      switch (c) {
+        case '\n': o += "\\n"; break;
+        case '\t': o += "\\t"; break;
+        case '\r': o += "\\r"; break;
+        case '\\': o += "\\\\"; break;
+        case '"':  o += "\\\""; break;
+        case '\0': o += "\\0"; break;
+        default: {
+          unsigned char u = (unsigned char)c;
+          if (u < 0x20 || u == 0x7F) { const char* h = "0123456789ABCDEF"; o += "\\x"; o += h[u>>4]; o += h[u&0xF]; }
+          else o += c;
+        }
+      }
+    }
+    o += '"'; return o;
+  };
+  auto mQuoteKey = [&](std::string_view s) {
+    if (mNeeds(s)) {
+      for (unsigned char c : s) if (c < 0x20 || c == 0x7F) return mDQuote(s);
+      return mQuote(s);
+    }
+    return std::string(s);
+  };
+  auto roundTrips = [](std::string_view s) {
+    if (!isValidUTF8(reinterpret_cast<const uint8_t*>(s.data()), s.size())) return true; // text-format loss, not a quoting defect
+    asvJSON j; j.putString("k", s);
+    std::string y; try { y = j.toYAML(); } catch (...) { return false; }
+    asvJSON b; if (!b.fromYAML(y)) return false;
+    asvJSONValue* m = b.get("k");
+    return m && m->type == asvJSONValue::STRING && m->getStringView() == s;
+  };
+  auto check = [&](std::string_view s) {
+    ASSERT(asvJSONInternal::yamlNeedsQuotes(s) == mNeeds(s));
+    ASSERT_EQ(asvJSONInternal::yamlQuote(s), mQuote(s));
+    ASSERT_EQ(asvJSONInternal::yamlDQuote(s), mDQuote(s));
+    ASSERT_EQ(asvJSONInternal::yamlQuoteKey(s), mQuoteKey(s));
+    if (asvJSONInternal::yamlLooksNumeric(s)) ASSERT(asvJSONInternal::yamlNeedsQuotes(s)); // numeric => quoted
+    ASSERT(roundTrips(s));
+  };
+  for (int i = 0; i < 256; i++) { char c = (char)i; check(std::string_view(&c, 1)); }
+  const char* fixed[] = {
+    "", "a", "abc", "key", "hello world", " leading", "trailing ", "a b", "a\tb", "a\nb", "a\rb",
+    "null","NULL","Null","true","TRUE","True","false","FALSE","False","yes","YES","Yes","no","NO","No",
+    "on","ON","On","off","OFF","Off","y","Y","n","N","0","1","123","-5","+7","1.5","001","1e4","-0.5",
+    ".5","5.","1E+10","0x10","1e","--5","1 2","inf","nan","Infinity","+Infinity","-Infinity","NaN",
+    ".inf","-.inf","+.inf",".Inf",".INF",".nan",".NaN",".NAN","~","---","...","-","?","--",
+    "a:b","a#b","a{b","a}b","a[b","a]b","a,b","a&b","a*b","a!b","a|b","a>b","a'b","a\"b","a%b","a@b","a`b",
+    "123abc","abc123","-a","-1","-1a","+","++","1-2","1.2.3",".e5","e5","yes-man","null-ish","key:value",
+    "http://x","x=1","a\\b","ключ","ключ поле",
+  };
+  for (auto s : fixed) check(std::string_view(s));
+  // The exact regression shapes: block-scalar content that starts with '&' and
+  // carries '|', '>' or '{' (single- and multi-line, clip and strip).
+  const char* block[] = {
+    "&a|b\n", "&a|b\nc\n", "&a>b\nc\n", "&a{b\nc\n", "&Y|a@~-\"\n", "_a&b0{9\n@",
+    "&x\n", "&x|\n", "a&b|c\n", "&|>\n", "&a|b", "x\n&a|b\ny\n",
+  };
+  for (auto s : block) check(std::string_view(s));
+  { const char n1[] = {'a', 0, 'b'}; check(std::string_view(n1, 3)); }
+  { const char n2[] = {0}; check(std::string_view(n2, 1)); }
+  std::mt19937_64 rng(211);
+  const unsigned char vocab[] = {
+    'a','b','c','X','Y','Z','_','0','1','9',' ','-','.',':',',','[',']','{','}','#','&','*','!','|','>','\'','"','%','@','`','~','?','\t','\n',0x01,0x7F,0xC3,0xA9,0x00
+  };
+  const int VN = (int)sizeof(vocab);
+  for (int it = 0; it < 30000; it++) {
+    int len = (int)(rng() % 12);
+    std::string s;
+    for (int j = 0; j < len; j++) s += (char)vocab[rng() % VN];
+    check(std::string_view(s));
+  }
+  for (int it = 0; it < 20000; it++) {
+    int len = (int)(rng() % 10);
+    std::string s;
+    for (int j = 0; j < len; j++) s += (char)(rng() & 0xFF);
+    check(std::string_view(s));
+  }
+}
+
 TEST(testDateTimeSentinelGuard) {
   // Wave 76: timegm's (time_t)-1 FAILURE SENTINEL. tryParseDateTime used to
   // accept every grammatically valid ISO string and store whatever timegm
@@ -53212,6 +53338,7 @@ RUN(testDateTimeFmtParseInverse);
 RUN(testMakeDateTimeNormalization);
 RUN(testXmlSanitizeNameModel);
 RUN(testCppNameSanitizerModel);
+RUN(testYamlScalarQuotingModel);
 RUN(testDateTimeSentinelGuard);
 RUN(testCppReaderEscapeSelfConsistency);
 RUN(testYamlDotFormFloats);

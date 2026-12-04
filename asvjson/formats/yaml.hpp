@@ -1059,6 +1059,10 @@ inline std::string yamlParseInlineValue(std::string_view s, int depth = 0);
 // Forward declaration for the block-scalar parser (used by the anchor pre-scan)
 inline std::string yamlParseBlockScalar(const std::string& header, const std::vector<std::string>& lines, size_t& li, bool isFolded, int parentIndent);
 
+// Forward declaration for the block-scalar header predicate (used by the anchor
+// pre-scan to skip block-scalar body lines, which are literal text).
+inline bool yamlIsBlockScalarHeader(std::string_view content);
+
 // Forward declaration for embedded "!!yaml ..." documents (nested parse)
 inline std::string yamlToJson(std::string_view input);
 
@@ -2418,16 +2422,33 @@ inline bool yamlBuildAnchorMap(std::vector<std::string>& lines,
 	// this one receives a depth VALUE on the entry check's own scale.
 	if (depth > static_cast<int>(MAX_YAML_DEPTH)) throw asvJSONError("YAML: maximum anchor recursion depth exceeded");
 	bool found = false;
+	// Block-scalar body lines are literal text and can never define an anchor.
+	// Track the indent of an open block-scalar header and skip every deeper line,
+	// exactly like yamlNormalizeSeqItems does (which runs first on these same
+	// lines). Without this a body line such as "  &a|b" was misread as anchor
+	// "&a" plus a block-scalar header "|b", and the document died with
+	// "unexpected content after block scalar header" (probe sw211).
+	int bsBodyIndent = -1;
 	for (size_t li = 0; li < lines.size(); li++) {
+		int indent = countIndent(lines[li]);
+		std::string_view raw = stripIndent(lines[li]);
+		if (bsBodyIndent >= 0) {
+			if (raw.empty()) continue;            // blank line stays inside the body
+			if (indent > bsBodyIndent) continue;  // deeper line is body text, not structure
+			bsBodyIndent = -1;                     // dedent: the body has ended
+		}
+		// A plain block-scalar header ("k: |", "- >", bare "|") opens a body to skip.
+		// The anchored form ("&x |", "k: &x |") is NOT caught here (yamlIsBlockScalarHeader
+		// does not see past the anchor) and opens its body from the anchor branch below.
+		if (yamlIsBlockScalarHeader(raw)) { bsBodyIndent = indent; continue; }
 		// Cheap pre-filter: lines without the '&' character cannot define anchors.
 		if (lines[li].find('&') == std::string_view::npos) continue;
-		int indent = countIndent(lines[li]);
-		std::string_view content = stripIndent(lines[li]);
-		content = yamlStripComment(content);
+		std::string_view content = yamlStripComment(raw);
 		if (content.empty() || content[0] == '#') continue;
 
 		auto pc = yamlPrecomputeQuotes(content);
 		size_t amp = 0;
+		bool openedBlock = false;
 		while ((amp = content.find('&', amp)) != std::string_view::npos) {
 			if (pc.inQuote[amp] || pc.inFlow[amp]) {
 				amp++;
@@ -2473,6 +2494,7 @@ inline bool yamlBuildAnchorMap(std::vector<std::string>& lines,
 						// Anchor on a block-scalar header ("&x |"): the anchored
 						// value is the block scalar built from the following deep
 						// lines, JSON-quoted exactly like the main pass emits it.
+						openedBlock = true; // its body is literal text - skip it below
 						size_t aLi = li;
 						bool aFolded = (rv[0] == '>');
 						std::string atext = yamlParseBlockScalar(std::string(rv), lines, aLi, aFolded, indent);
@@ -2549,6 +2571,7 @@ inline bool yamlBuildAnchorMap(std::vector<std::string>& lines,
 			}
 			amp = ne; // advance past this anchor before searching for the next
 		}
+		if (openedBlock) bsBodyIndent = indent; // an anchored block scalar opened a body
 	}
 	return found;
 }
