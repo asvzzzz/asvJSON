@@ -28376,6 +28376,81 @@ TEST(testJsonEscapeUnescapeInverse) {
   }
 }
 
+TEST(testPlistEntityEscapeInverse) {
+  // xmlEscapeContent (detail/escape.hpp) and plistUnescape (formats/plist.hpp)
+  // are the plist/XML entity transport pair. The foundational invariant is that
+  // they are inverses: plistUnescape(xmlEscapeContent(S)) == S for every XML-
+  // serializable byte string. Probe sw199 (every single byte + 50k random
+  // hostile strings + the entity/reference model) reports 0 defects; this pins
+  // it plus the subtle plistUnescape boundaries the end-to-end plist matrix
+  // (wave 105 axis 6) never reached at the primitive level.
+  // I1/I2: every XML-serializable byte round-trips; a disallowed control byte
+  // is a named throw. xmlCharAllowed = >= 0x20 or tab/LF/CR.
+  for (int b = 0; b < 256; b++) {
+    std::string s(1, (char)b);
+    bool allowed = (b >= 0x20 || b == '\t' || b == '\n' || b == '\r');
+    if (allowed) {
+      std::string esc = asvJSONInternal::xmlEscapeContent(s);
+      ASSERT(asvJSONInternal::plistUnescape(esc) == s);
+      // The escaped form carries no raw markup char (each is an entity).
+      ASSERT(esc.find('<') == std::string::npos);
+      ASSERT(esc.find('>') == std::string::npos);
+      ASSERT(esc.find('"') == std::string::npos);
+      ASSERT(esc.find('\'') == std::string::npos);
+    } else {
+      bool threw = false;
+      try { asvJSONInternal::xmlEscapeContent(s); } catch (const asvJSONError&) { threw = true; }
+      ASSERT(threw);
+    }
+  }
+  // I3: the entity / character-reference model.
+  ASSERT(asvJSONInternal::plistUnescape("&amp;") == "&");
+  ASSERT(asvJSONInternal::plistUnescape("&lt;") == "<");
+  ASSERT(asvJSONInternal::plistUnescape("&gt;") == ">");
+  ASSERT(asvJSONInternal::plistUnescape("&quot;") == "\"");
+  ASSERT(asvJSONInternal::plistUnescape("&apos;") == "'");
+  ASSERT(asvJSONInternal::plistUnescape("&#65;") == "A");
+  ASSERT(asvJSONInternal::plistUnescape("&#x41;") == "A");
+  ASSERT(asvJSONInternal::plistUnescape("&#X41;") == "A");
+  ASSERT(asvJSONInternal::plistUnescape("&#1114111;") == std::string("\xF4\x8F\xBF\xBF")); // U+10FFFF
+  // A surrogate reference substitutes U+FFFD (never ill-formed WTF-8).
+  ASSERT(asvJSONInternal::plistUnescape("&#xD800;") == std::string("\xEF\xBF\xBD"));
+  ASSERT(asvJSONInternal::plistUnescape("&#55296;") == std::string("\xEF\xBF\xBD"));
+  // cp == 0 and > U+10FFFF stay literal (no legal scalar to name).
+  ASSERT(asvJSONInternal::plistUnescape("&#0;") == "&#0;");
+  ASSERT(asvJSONInternal::plistUnescape("&#1114112;") == "&#1114112;");
+  // A malformed hex ref, an unknown entity, an over-long entity and a missing
+  // semicolon all pass through as literal text (never a fabricated value).
+  ASSERT(asvJSONInternal::plistUnescape("&#xG;") == "&#xG;");
+  ASSERT(asvJSONInternal::plistUnescape("&unknown;") == "&unknown;");
+  ASSERT(asvJSONInternal::plistUnescape("&abcdefghijklm;") == "&abcdefghijklm;");
+  ASSERT(asvJSONInternal::plistUnescape("&amp") == "&amp");
+  ASSERT(asvJSONInternal::plistUnescape("a&amp;b&#65;c") == "a&bAc");
+  // I4: random XML-serializable byte strings round-trip.
+  std::mt19937_64 rng(999);
+  for (int it = 0; it < 20000; it++) {
+    std::string s;
+    size_t n = rng() % 20;
+    for (size_t k = 0; k < n; k++) {
+      unsigned r = rng() % 100;
+      if (r < 15) s += "&<>\"'"[rng() % 5];
+      else if (r < 40) s += (char)(0x80 + rng() % 0x80);
+      else s += (char)(0x20 + rng() % 0x60);
+    }
+    ASSERT(asvJSONInternal::plistUnescape(asvJSONInternal::xmlEscapeContent(s)) == s);
+  }
+  // xmlEscapeTextInto: the text-content set (quotes stay literal), same control rule.
+  {
+    std::string out;
+    asvJSONInternal::xmlEscapeTextInto(out, "a<b>&c\"d'e");
+    ASSERT(out == "a&lt;b&gt;&amp;c\"d'e");
+    bool threw = false;
+    try { std::string o2; asvJSONInternal::xmlEscapeTextInto(o2, std::string(1, (char)0x01)); }
+    catch (const asvJSONError&) { threw = true; }
+    ASSERT(threw);
+  }
+}
+
 TEST(testDateTimeSentinelGuard) {
   // Wave 76: timegm's (time_t)-1 FAILURE SENTINEL. tryParseDateTime used to
   // accept every grammatically valid ISO string and store whatever timegm
@@ -52190,6 +52265,7 @@ RUN(testGetNestedEscapeForms);
 RUN(testLocaleIndependentNumbers);
 RUN(testUtf8ValidatorExhaustive);
 RUN(testJsonEscapeUnescapeInverse);
+RUN(testPlistEntityEscapeInverse);
 RUN(testDateTimeSentinelGuard);
 RUN(testCppReaderEscapeSelfConsistency);
 RUN(testYamlDotFormFloats);
