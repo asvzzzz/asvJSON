@@ -28451,6 +28451,66 @@ TEST(testPlistEntityEscapeInverse) {
   }
 }
 
+TEST(testJsonPointerEscapeInverse) {
+  // jsonPointerEscaped and decodeJSONPointerKey (core.hpp) are the RFC 6901
+  // token transport pair: diff() emits member paths through the encoder, the
+  // pointer readers decode them. The foundational invariant is that they are
+  // inverses: decode(encode(S)) == S for every byte string. Probe sw200 (every
+  // single byte + 100k random hostile strings + the escape-order and decoder
+  // tables) reports 0 defects; this pins it plus the canonical escaping-order
+  // bug and the documented lenient lone-tilde superset.
+  // I1: every single byte round-trips.
+  for (int b = 0; b < 256; b++) {
+    std::string s(1, (char)b);
+    ASSERT(asvJSONInternal::decodeJSONPointerKey(asvJSONInternal::jsonPointerEscaped(s)) == s);
+  }
+  // I2: escape ORDER correctness (the canonical JSON Pointer bug). A literal
+  // "~1" in a key must encode to "~01" so it does NOT decode as "/".
+  ASSERT(asvJSONInternal::jsonPointerEscaped("~1") == "~01");
+  ASSERT(asvJSONInternal::decodeJSONPointerKey(asvJSONInternal::jsonPointerEscaped("~1")) == "~1");
+  ASSERT(asvJSONInternal::jsonPointerEscaped("~0") == "~00");
+  ASSERT(asvJSONInternal::decodeJSONPointerKey(asvJSONInternal::jsonPointerEscaped("~0")) == "~0");
+  ASSERT(asvJSONInternal::jsonPointerEscaped("/") == "~1");
+  ASSERT(asvJSONInternal::jsonPointerEscaped("~") == "~0");
+  ASSERT(asvJSONInternal::jsonPointerEscaped("a/b~c") == "a~1b~0c");
+  ASSERT(asvJSONInternal::decodeJSONPointerKey("a~1b~0c") == "a/b~c");
+  // I3: the decoder model. ~0 -> ~, ~1 -> /, a lone ~ (not 0/1) stays literal
+  // (the documented lenient superset, testPointerLenientTilde).
+  ASSERT(asvJSONInternal::decodeJSONPointerKey("~0") == "~");
+  ASSERT(asvJSONInternal::decodeJSONPointerKey("~1") == "/");
+  ASSERT(asvJSONInternal::decodeJSONPointerKey("~") == "~");
+  ASSERT(asvJSONInternal::decodeJSONPointerKey("~2") == "~2");
+  ASSERT(asvJSONInternal::decodeJSONPointerKey("~a~") == "~a~");
+  ASSERT(asvJSONInternal::decodeJSONPointerKey("") == "");
+  ASSERT(asvJSONInternal::decodeJSONPointerKey("plain") == "plain");
+  ASSERT(asvJSONInternal::decodeJSONPointerKey("~01") == "~1");
+  ASSERT(asvJSONInternal::decodeJSONPointerKey("~10") == "/0");
+  ASSERT(asvJSONInternal::decodeJSONPointerKey("~~") == "~~");
+  // I4: the encoded form is a valid RFC 6901 token: no raw '/', every '~' is
+  // followed by '0' or '1'.
+  for (int b = 0; b < 256; b++) {
+    std::string e = asvJSONInternal::jsonPointerEscaped(std::string(1, (char)b));
+    ASSERT(e.find('/') == std::string::npos);
+    for (size_t i = 0; i < e.size(); i++) {
+      if (e[i] == '~') { ASSERT(i + 1 < e.size()); ASSERT(e[i+1] == '0' || e[i+1] == '1'); }
+    }
+  }
+  // I5: random hostile byte strings round-trip.
+  std::mt19937_64 rng(200);
+  for (int it = 0; it < 30000; it++) {
+    std::string s;
+    size_t n = rng() % 16;
+    for (size_t k = 0; k < n; k++) {
+      unsigned r = rng() % 100;
+      if (r < 30) s += "/~"[rng() % 2];
+      else if (r < 40) s += (char)(rng() % 2 ? '0' : '1');
+      else if (r < 55) s += (char)(rng() % 128);
+      else s += (char)(rng() % 256);
+    }
+    ASSERT(asvJSONInternal::decodeJSONPointerKey(asvJSONInternal::jsonPointerEscaped(s)) == s);
+  }
+}
+
 TEST(testDateTimeSentinelGuard) {
   // Wave 76: timegm's (time_t)-1 FAILURE SENTINEL. tryParseDateTime used to
   // accept every grammatically valid ISO string and store whatever timegm
@@ -52266,6 +52326,7 @@ RUN(testLocaleIndependentNumbers);
 RUN(testUtf8ValidatorExhaustive);
 RUN(testJsonEscapeUnescapeInverse);
 RUN(testPlistEntityEscapeInverse);
+RUN(testJsonPointerEscapeInverse);
 RUN(testDateTimeSentinelGuard);
 RUN(testCppReaderEscapeSelfConsistency);
 RUN(testYamlDotFormFloats);
