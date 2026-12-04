@@ -3293,6 +3293,27 @@ inline void diffImpl(const asvJSONValue& a, const asvJSONValue& b, std::string p
 	// same silent-degradation style as the `if (!op) return;` guards.
 	if (depth > static_cast<int>(asvJSONValue::MAX_NESTING_DEPTH)) return;
 
+	// A yaml_set flag difference between two otherwise member-identical OBJECTs is
+	// invisible to the member-wise recursion below (the flag is not a member), so
+	// the diff would come back EMPTY while operator== reports the trees unequal -
+	// a violation of the "empty diff <=> equal trees" invariant. The flag has no
+	// member spelling, so replace the whole subtree: cloneValue keeps the flag and
+	// the patch TEXT carries the {"$set":[...]} envelope the parser re-recognizes.
+	// This single guard covers the root, an object child and an array element
+	// uniformly because every recursion re-enters here.
+	if (a.type == asvJSONValue::OBJECT && b.type == asvJSONValue::OBJECT &&
+	    a.obj && b.obj && a.yaml_set != b.yaml_set) {
+		auto cv = cloneValue(&b);
+		if (!cv) return;
+		auto op = asvJSONValue::makeObject();
+		if (!op) return;
+		op->emplace("op", asvJSONValue::makeStringView("replace"));
+		op->emplace("path", asvJSONValue::makeString(path.data(), path.size()));
+		op->emplace("value", std::move(cv));
+		patch.push(std::move(op));
+		return;
+	}
+
 	// If both are objects, recurse into shared keys
 	if (a.type == asvJSONValue::OBJECT && b.type == asvJSONValue::OBJECT && a.obj && b.obj) {
 		// Keys in a but not in b  ->  remove

@@ -3480,6 +3480,85 @@ TEST(testDiffOrderInsensitiveConsistency) {
 	}
 }
 
+TEST(testDiffSetFlagReplace) {
+	// Axis 56: a yaml_set flag difference is invisible to the member-wise diff
+	// recursion (the flag is not a member), so a nested set-vs-plain-map (or a
+	// set whose members are identical) used to produce an EMPTY diff while
+	// operator== reports the trees unequal - a violation of the "empty diff <=>
+	// equal trees" invariant (axis 53 P3). diffImpl now replaces the whole
+	// subtree when the two OBJECT children differ by the flag. Pin:
+	//   D1 nested set vs plain map (same members) => non-empty diff, cycle == b
+	//   D2 set -> set with different members       => cycle == b
+	//   D3 root-level set vs plain map             => cycle == b
+	//   D4 set inside an array element             => cycle == b
+	//   D5 combined (set + special + array grow)   => cycle == b
+	//   D6 raw_number via an out-of-range literal  => cycle == b
+	// The full cycle is diff(a,b) -> serialize -> parse -> applyPatch(a,patch) == b.
+	auto cycle = [](const asvJSON& a, const asvJSON& b) -> bool {
+	  asvJSON patch = a.diff(b);
+	  std::string text = patch.serialize();
+	  asvJSON parsed;
+	  if (!parsed.parse(text)) return false;
+	  asvJSON target = a;
+	  if (!target.applyPatch(parsed)) return false;
+	  bool ta = target.getRoot() != nullptr, tb = b.getRoot() != nullptr;
+	  if (!ta || !tb) return ta == tb;
+	  return *target.getRoot() == *b.getRoot();
+	};
+	auto patchSize = [](const asvJSON& d) -> size_t {
+	  auto* r = d.getRoot();
+	  return r ? r->size() : 0;
+	};
+	// D1: nested set vs plain map with the SAME member names
+	{
+	  asvJSON a, b;
+	  a.parse(R"({"s":{"x":null,"y":null}})");
+	  b.parse(R"({"s":{"$set":["x","y"]}})");
+	  ASSERT(b.getRoot()->get("s")->yaml_set);
+	  ASSERT(*a.getRoot() != *b.getRoot());
+	  ASSERT(patchSize(a.diff(b)) > 0);
+	  ASSERT(cycle(a, b));
+	}
+	// D2: set -> set, different members
+	{
+	  asvJSON a, b;
+	  a.parse(R"({"s":{"$set":["a"]}})");
+	  b.parse(R"({"s":{"$set":["a","b","c"]}})");
+	  ASSERT(cycle(a, b));
+	}
+	// D3: root-level set vs plain map
+	{
+	  asvJSON a, b;
+	  a.parse(R"({"x":null,"y":null})");
+	  b.parse(R"({"$set":["x","y"]})");
+	  ASSERT(b.getRoot()->yaml_set);
+	  ASSERT(cycle(a, b));
+	}
+	// D4: set inside an array element
+	{
+	  asvJSON a, b;
+	  a.parse(R"({"arr":[{"s":{"x":null}}]})");
+	  b.parse(R"({"arr":[{"s":{"$set":["x"]}}]})");
+	  ASSERT(cycle(a, b));
+	}
+	// D5: combined - set flag + a special type + an array grow in one document
+	{
+	  asvJSON a, b;
+	  a.parse(R"({"set":{"x":null},"d":0,"arr":[1,2]})");
+	  b.parse(R"({"set":{"$set":["x"]},"d":"2024-01-01T00:00:00Z","arr":[1,2,3]})");
+	  ASSERT(cycle(a, b));
+	}
+	// D6: raw_number via an out-of-range literal rides the patch text (the only
+	// parser-reachable raw form) - the cycle reproduces the raw STRING node.
+	{
+	  asvJSON a, b;
+	  a.parse(R"({"v":0})");
+	  b.parse(R"({"v":18446744073709551615})");
+	  ASSERT(b.getRoot()->get("v")->raw_number);
+	  ASSERT(cycle(a, b));
+	}
+}
+
 TEST(testValuesEqualAgreesWithOperatorEqual) {
 	// Two independent equality implementations: operator== (used by diff) and the free
 	// valuesEqual (used by applyPatch "test"). They must AGREE on every parser-
@@ -49871,6 +49950,7 @@ int main() {
 	RUN(testDeepTreeIterativeTeardown);
 	RUN(testOperatorEqualEquivalence);
 	RUN(testDiffOrderInsensitiveConsistency);
+	RUN(testDiffSetFlagReplace);
 	RUN(testValuesEqualAgreesWithOperatorEqual);
 	RUN(testSaxStreamChunkBoundaryDeterminism);
 	
