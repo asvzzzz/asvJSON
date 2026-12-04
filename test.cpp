@@ -3877,6 +3877,75 @@ TEST(testSpecialTypeTextTransportMatrix) {
 	}
 }
 
+TEST(testCustomTagTextTransport) {
+	// Axis 61: completes the special-type text matrix (axes 59/60) and the binary
+	// CUSTOM_TAG row (axis 58). CUSTOM_TAG has the Extended-JSON envelope
+	// {"$customTag":{"name":...,"value":...}} recognized by core parse(), so the 8
+	// block/envelope text formats carry it losslessly; the flat formats degrade to
+	// the envelope TEXT; plist keeps only the payload (tag lost); tron degrades to
+	// null; xml REFUSES to encode a CUSTOM_TAG (documented, like BSON).
+	using TV = asvJSONValue::Type;
+	struct F { const char* n; std::string(*e)(asvJSON&); bool(*d)(asvJSON&, const std::string&); };
+	F fmts[] = {
+	  { "json",     [](asvJSON& j)->std::string{return j.serialize();},     [](asvJSON& j,const std::string& s)->bool{return j.parse(s);} },
+	  { "json5",    [](asvJSON& j)->std::string{return j.toJSON5();},       [](asvJSON& j,const std::string& s)->bool{return j.fromJSON5(s);} },
+	  { "yaml",     [](asvJSON& j)->std::string{return j.toYAML();},        [](asvJSON& j,const std::string& s)->bool{return j.fromYAML(s);} },
+	  { "toml",     [](asvJSON& j)->std::string{return j.toTOML();},        [](asvJSON& j,const std::string& s)->bool{return j.fromTOML(s);} },
+	  { "ini",      [](asvJSON& j)->std::string{return j.toINI();},         [](asvJSON& j,const std::string& s)->bool{return j.fromINI(s);} },
+	  { "csv",      [](asvJSON& j)->std::string{return j.toCSV();},         [](asvJSON& j,const std::string& s)->bool{return j.fromCSV(s);} },
+	  { "dotenv",   [](asvJSON& j)->std::string{return j.toDotenv();},      [](asvJSON& j,const std::string& s)->bool{return j.fromDotenv(s);} },
+	  { "javaprop", [](asvJSON& j)->std::string{return j.toJavaProp();},    [](asvJSON& j,const std::string& s)->bool{return j.fromJavaProp(s);} },
+	  { "goon",     [](asvJSON& j)->std::string{return j.toGOON();},        [](asvJSON& j,const std::string& s)->bool{return j.fromGOON(s);} },
+	  { "toon",     [](asvJSON& j)->std::string{return j.toTOON();},        [](asvJSON& j,const std::string& s)->bool{return j.fromTOON(s);} },
+	  { "ron",      [](asvJSON& j)->std::string{return j.toRON();},         [](asvJSON& j,const std::string& s)->bool{return j.fromRON(s);} },
+	  { "ade",      [](asvJSON& j)->std::string{return j.toADE();},         [](asvJSON& j,const std::string& s)->bool{return j.fromADE(s);} },
+	  { "sexpr",    [](asvJSON& j)->std::string{return j.toSexpr();},       [](asvJSON& j,const std::string& s)->bool{return j.fromSexpr(s);} },
+	  { "plist",    [](asvJSON& j)->std::string{return j.toPlist();},       [](asvJSON& j,const std::string& s)->bool{return j.fromPlist(s);} },
+	  { "tron",     [](asvJSON& j)->std::string{return j.toTRON();},        [](asvJSON& j,const std::string& s)->bool{return j.fromTRON(s);} },
+	};
+	auto mkTag = [](const char* name, std::unique_ptr<asvJSONValue> val) {
+	  auto v = std::make_unique<asvJSONValue>();
+	  v->type = TV::CUSTOM_TAG; v->str_data = name; v->custom_value = std::move(val); return v; };
+	auto roundTrip = [&](const char* key, std::unique_ptr<asvJSONValue> v, F& f) -> asvJSON {
+	  asvJSON src; src.setRoot(asvJSONValue::makeObject());
+	  src.getRoot()->obj->emplace(std::string(key), std::move(v));
+	  std::string text; try { text = f.e(src); } catch (...) { return asvJSON{}; }
+	  asvJSON out; f.d(out, text); return out; };
+	auto getVal = [](asvJSON& o, const char* fmt, const char* key) -> asvJSONValue* {
+	  if (!o.getRoot()) return nullptr;
+	  if (std::string(fmt) == "csv") { auto* row = o.getRoot()->get((size_t)0); return row ? row->get(key) : nullptr; }
+	  return o.getRoot()->get(key); };
+	auto isLossless = [](const char* n){
+	  for (const char* x : {"json","json5","yaml","goon","toon","ron","ade","sexpr"})
+	    if (std::string(n) == x) return true; return false; };
+	auto in = [](const char* n, std::initializer_list<const char*> xs){
+	  for (auto* x : xs) if (std::string(n) == x) return true; return false; };
+	for (auto& f : fmts) {
+	  asvJSON o = roundTrip("c", mkTag("mytag", asvJSONValue::makeInt(42)), f);
+	  auto* n = getVal(o, f.n, "c");
+	  if (isLossless(f.n))
+	    ASSERT(n && n->type == TV::CUSTOM_TAG && n->str_data == "mytag" &&
+	           n->custom_value && n->custom_value->type == TV::INT && n->custom_value->num == 42);
+	  else if (in(f.n, {"toml","ini","csv","dotenv","javaprop"}))
+	    ASSERT(n && n->type == TV::STRING &&
+	           n->str_data == "{\"$customTag\":{\"name\":\"mytag\",\"value\":42}}");
+	  else if (std::string(f.n) == "plist")
+	    ASSERT(n && n->type == TV::INT && n->num == 42); // payload only, tag lost
+	  else // tron
+	    ASSERT(n && n->type == TV::NULL_VAL); // documented degrade to null
+	}
+	// xml: toXML() of a CUSTOM_TAG throws (documented, like BSON).
+	{
+	  asvJSON src; src.setRoot(asvJSONValue::makeObject());
+	  auto v = std::make_unique<asvJSONValue>();
+	  v->type = TV::CUSTOM_TAG; v->str_data = "mytag"; v->custom_value = asvJSONValue::makeInt(42);
+	  src.getRoot()->obj->emplace("c", std::move(v));
+	  bool threw = false;
+	  try { src.toXML(); } catch (...) { threw = true; }
+	  ASSERT(threw);
+	}
+}
+
 TEST(testValuesEqualAgreesWithOperatorEqual) {
 	// Two independent equality implementations: operator== (used by diff) and the free
 	// valuesEqual (used by applyPatch "test"). They must AGREE on every parser-
@@ -50273,6 +50342,7 @@ int main() {
 	RUN(testBinarySpecialTypeIdentity);
 	RUN(testDateTimeTimestampTextTransport);
 	RUN(testSpecialTypeTextTransportMatrix);
+	RUN(testCustomTagTextTransport);
 	RUN(testValuesEqualAgreesWithOperatorEqual);
 	RUN(testSaxStreamChunkBoundaryDeterminism);
 	
