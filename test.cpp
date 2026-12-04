@@ -43741,6 +43741,129 @@ TEST(testJSONPathSetTraversal) {
   }
 }
 
+TEST(testJSONPathMatchSearchMatrix) {
+  // Axis 75: match()/search() are the two regex filter functions. Both run the
+  // pattern through std::regex (ECMAScript); match() is anchored (regex_match,
+  // whole-string), search() is unanchored (regex_search, substring). The first
+  // argument is the ValueType input (a query or a string literal); the second is
+  // the pattern and MUST be a string literal (a query-as-pattern is a documented
+  // narrowing -> false). A non-STRING input, an undecodable pattern, or an
+  // invalid regex all yield false (the regex_error is caught, never escapes).
+  // RFC 9535 2.4.7 gives search() an optional third flags argument; std::regex
+  // has no dotall/extended mode to map s/x to, so a 3rd argument is a named
+  // invalid path on both sides. Every filter hosts its target as an ARRAY
+  // element so @ binds to the object (a filter over an OBJECT root iterates the
+  // member VALUES, so @.s would resolve to Nothing).
+  auto host = [](const char* obj) {
+    asvJSON j; std::string s = std::string("[") + obj + "]";
+    bool ok = j.parse(std::string_view(s)); ASSERT(ok); return j;
+  };
+
+  // --- anchoring: match is full, search is substring ---
+  {
+    asvJSON j = host(R"({"s":"abc"})");
+    ASSERT(j.query("$[?match(@.s,\"abc\")]").size() == 1);
+    ASSERT(j.query("$[?match(@.s,\"b\")]").size() == 0);     // anchored -> no partial
+    ASSERT(j.query("$[?search(@.s,\"b\")]").size() == 1);    // unanchored -> substring
+    ASSERT(j.query("$[?search(@.s,\"abc\")]").size() == 1);
+    ASSERT(j.query("$[?search(@.s,\"abcd\")]").size() == 0);
+  }
+
+  // --- empty pattern / empty string ---
+  {
+    asvJSON j = host(R"({"s":""})");
+    ASSERT(j.query("$[?match(@.s,\"\")]").size() == 1);      // empty ~ empty
+    ASSERT(j.query("$[?search(@.s,\"\")]").size() == 1);     // empty pattern matches anywhere
+    ASSERT(j.query("$[?match(@.s,\"a\")]").size() == 0);
+    ASSERT(j.query("$[?match(@.s,\".*\")]").size() == 1);
+  }
+
+  // --- ECMAScript regex features (operand "aXc") ---
+  {
+    asvJSON j = host(R"({"s":"aXc"})");
+    ASSERT(j.query("$[?match(@.s,\"a.c\")]").size() == 1);          // dot
+    ASSERT(j.query("$[?match(@.s,\"[a-z]X[a-z]\")]").size() == 1);  // char class
+    ASSERT(j.query("$[?match(@.s,\"a(X|Z)c\")]").size() == 1);      // alternation
+    ASSERT(j.query("$[?search(@.s,\"a(X|Z)c\")]").size() == 1);
+    ASSERT(j.query("$[?match(@.s,\"a(b|Z)c\")]").size() == 0);      // alternation miss
+    ASSERT(j.query("$[?match(@.s,\"a.*c\")]").size() == 1);         // greedy quantifier
+    ASSERT(j.query("$[?match(@.s,\"a+c\")]").size() == 0);          // a+ needs a repeat
+  }
+
+  // --- case sensitivity (no i flag; a flags argument is rejected) ---
+  {
+    asvJSON j = host(R"({"s":"abc"})");
+    ASSERT(j.query("$[?match(@.s,\"ABC\")]").size() == 0);          // case-sensitive
+    ASSERT(!j.isValidPath("$.match(@.s,\"x\",\"i\")"));             // 3rd arg -> invalid
+    ASSERT(!j.isValidPath("$[?search(@.s,\"x\",\"i\")]"));
+  }
+
+  // --- invalid regex -> false, no throw escapes the query ---
+  {
+    asvJSON j = host(R"({"s":"abc"})");
+    ASSERT(j.query("$[?match(@.s,\"[\")]").size() == 0);
+    ASSERT(j.query("$[?match(@.s,\"(\")]").size() == 0);
+    ASSERT(j.query("$[?search(@.s,\"a)\")]").size() == 0);
+    ASSERT(j.query("$[?match(@.s,\"a**\")]").size() == 0);
+  }
+
+  // --- non-string first argument -> false ---
+  {
+    asvJSON j = host(R"({"n":5,"b":true,"nul":null,"arr":[1],"o":{}})");
+    ASSERT(j.query("$[?match(@.n,\"5\")]").size() == 0);
+    ASSERT(j.query("$[?match(@.b,\"true\")]").size() == 0);
+    ASSERT(j.query("$[?match(@.nul,\"x\")]").size() == 0);
+    ASSERT(j.query("$[?match(@.arr,\"x\")]").size() == 0);
+    ASSERT(j.query("$[?match(@.o,\"x\")]").size() == 0);
+  }
+
+  // --- string-literal first argument (RFC ValueType input) ---
+  {
+    asvJSON j = host(R"({"s":"x"})");
+    ASSERT(j.query("$[?match(\"hello\",\"hello\")]").size() == 1);
+    ASSERT(j.query("$[?match(\"hello\",\"ell\")]").size() == 0);    // anchored
+    ASSERT(j.query("$[?search(\"hello\",\"ell\")]").size() == 1);   // substring
+  }
+
+  // --- query as PATTERN -> false (pattern must be a literal) ---
+  {
+    asvJSON j = host(R"({"s":"abc","p":"abc"})");
+    ASSERT(j.query("$[?match(@.s,@.p)]").size() == 0);
+    ASSERT(j.query("$[?search(@.s,@.p)]").size() == 0);
+  }
+
+  // --- raw_number STRING operand works (it IS a string) ---
+  {
+    asvJSON r; ASSERT(r.parse(std::string_view("[{\"v\":18446744073709551615}]")));
+    const asvJSONValue* v = r.getRoot()->get(0)->get("v");
+    ASSERT(v->type == asvJSONValue::STRING && v->raw_number);
+    ASSERT(r.query("$[?match(@.v,\"1844.*15\")]").size() == 1);
+  }
+
+  // --- match()/search() are never path segments ---
+  {
+    asvJSON j;
+    ASSERT(!j.isValidPath("$.match()"));
+    ASSERT(!j.isValidPath("$.search()"));
+    ASSERT(!j.isValidPath("$.a.match()"));
+  }
+
+  // --- the bool result composes in logic ---
+  {
+    asvJSON j = host(R"({"s":"abc"})");
+    ASSERT(j.query("$[?match(@.s,\"a.*\") && @.s]").size() == 1);
+    ASSERT(j.query("$[?!match(@.s,\"zzz\")]").size() == 1);
+    ASSERT(j.query("$[?match(@.s,\"abc\") || match(@.s,\"nope\")]").size() == 1);
+  }
+
+  // --- multibyte operand (std::regex over UTF-8 bytes) ---
+  {
+    asvJSON j = host("{\"s\":\"\xd0\x9f\xd1\x80\xd0\xb8\xd0\xb2\"}");  // "Прив"
+    ASSERT(j.query("$[?search(@.s,\"\xd0\x9f\")]").size() == 1);       // lead byte of "П"
+    ASSERT(j.query("$[?match(@.s,\".+\")]").size() == 1);
+  }
+}
+
 TEST(testJSONPathFilterDifferential) {
 	asvJSON doc;
 	ASSERT(doc.parse(std::string_view(R"([{"obj":{"x":"y"},"arr":[2,3]}])")));
@@ -51907,6 +52030,7 @@ RUN(testSchemaJsonPointerRefs);
 	RUN(testJSONPathIdentityFlagFilters);
 	RUN(testJSONPathSpecialTypes);
 	RUN(testJSONPathSetTraversal);
+	RUN(testJSONPathMatchSearchMatrix);
 	RUN(testJSONPathFilterDifferential);
 	RUN(testSetTransportMatrix);
 	RUN(testADEEncoderMatrix);
