@@ -30291,6 +30291,143 @@ TEST(testJavaPropEscapeUnescapeModel) {
   }
 }
 
+TEST(testToonScalarQuotingModel) {
+  // The TOON scalar-quoting predicate model (formats/toon.hpp): toonLooksNumeric
+  // is the ENCODER's loose number-shape test (a leading-zero token like "007" is
+  // number-shaped so it gets quoted); toonIsJsonValue is the strict JSON-value test
+  // (true/false/null, a leading " { [, or a full JSON number grammar that rejects
+  // leading zeros, "1.", "1e", "-.5"); toonValNeedsQuotes quotes a token when it is
+  // empty, number-shaped, a JSON value, leads with '-' or '#', holds , \n \r :,
+  // a C0 control or DEL, leads/trails a space, holds a '"' (or, for keys, a '[');
+  // toonQuoteVal wraps it in a JSON-escaped double-quoted string iff it needs
+  // quotes. The model is pinned over every byte + a hostile table + random against
+  // independent models (both forKey values), and the end-to-end invariant is that a
+  // valid-UTF-8 value survives toTOON()->fromTOON() with its text preserved (the
+  // documented exception is a fully-offset RFC3339 string, which the core JSON
+  // parser types as DATETIME with identical text).
+  auto mLooksNumeric = [](std::string_view s) {
+    if (s.empty()) return false;
+    size_t i = (s.front()=='-')?1:0;
+    if (i>=s.size()) return s.front()=='-';
+    bool hasDigit=false;
+    while (i<s.size()&&s[i]>='0'&&s[i]<='9'){i++;hasDigit=true;}
+    if (i<s.size()&&s[i]=='.'){ i++; while(i<s.size()&&s[i]>='0'&&s[i]<='9'){i++;hasDigit=true;} }
+    if (hasDigit && i<s.size() && (s[i]=='e'||s[i]=='E')){
+      i++; if(i<s.size()&&(s[i]=='+'||s[i]=='-')) i++;
+      while(i<s.size()&&s[i]>='0'&&s[i]<='9') i++;
+    }
+    if (!hasDigit) return false;
+    return i==s.size();
+  };
+  auto mIsJsonValue = [](std::string_view s) {
+    if (s.empty()) return false;
+    if (s.front()=='"'||s.front()=='{'||s.front()=='[') return true;
+    if (s=="true"||s=="false"||s=="null") return true;
+    if (s.front()=='-'||(s.front()>='0'&&s.front()<='9')){
+      size_t i=(s.front()=='-')?1:0;
+      if (i>=s.size()) return false;
+      if (s[i]<'0'||s[i]>'9') return false;
+      if (s[i]=='0'&&i+1<s.size()&&s[i+1]>='0'&&s[i+1]<='9') return false;
+      bool hasIntDigit=false;
+      while (i<s.size()&&s[i]>='0'&&s[i]<='9'){i++;hasIntDigit=true;}
+      if (i<s.size()&&s[i]=='.'){
+        if (!hasIntDigit) return false;
+        i++;
+        if (i>=s.size()||s[i]<'0'||s[i]>'9') return false;
+        while (i<s.size()&&s[i]>='0'&&s[i]<='9') i++;
+      }
+      if (i<s.size()&&(s[i]=='e'||s[i]=='E')){
+        i++; if(i<s.size()&&(s[i]=='+'||s[i]=='-')) i++;
+        if (i>=s.size()||s[i]<'0'||s[i]>'9') return false;
+        while (i<s.size()&&s[i]>='0'&&s[i]<='9') i++;
+      }
+      return i==s.size();
+    }
+    return false;
+  };
+  auto mNeedsQuotes = [&](std::string_view s, bool forKey) {
+    if (s.empty()) return true;
+    if (mLooksNumeric(s)) return true;
+    if (mIsJsonValue(s)) return true;
+    if (s.front()=='-') return true;
+    if (s.front()=='#') return true;
+    for (char c : s) if (c==','||c=='\n'||c=='\r'||c==':') return true;
+    for (unsigned char c : s) if (c<0x20||c==0x7F) return true;
+    if (s.front()==' '||s.back()==' ') return true;
+    if (forKey && s.find('[')!=std::string::npos) return true;
+    if (s.find('"')!=std::string::npos) return true;
+    return false;
+  };
+  auto jsonEsc = [](std::string_view s) {
+    std::string o;
+    for (unsigned char c : s) {
+      if (c=='"'||c=='\\'){o+='\\';o+=(char)c;}
+      else if(c=='\n')o+="\\n"; else if(c=='\t')o+="\\t"; else if(c=='\r')o+="\\r";
+      else if(c=='\b')o+="\\b"; else if(c=='\f')o+="\\f";
+      else if(c<0x20){char b[8];snprintf(b,sizeof b,"\\u%04x",c);o+=b;}
+      else o+=(char)c;
+    }
+    return o;
+  };
+  auto valRT = [&](std::string_view sv) {
+    if (!isValidUTF8(reinterpret_cast<const uint8_t*>(sv.data()), sv.size())) return true;
+    std::string s(sv);
+    asvJSON src; if (!src.parse("{\"k\":\"" + jsonEsc(s) + "\"}")) return false;
+    std::string t; try { t = src.toTOON(); } catch (...) { return false; }
+    asvJSON back; if (!back.fromTOON(t)) return false;
+    asvJSONValue* m = back.get("k");
+    if (!m) return false;
+    if (m->type == asvJSONValue::STRING) return m->getStringView() == s;
+    if (m->type == asvJSONValue::DATETIME) { // documented offset-datetime re-type, text preserved
+      std::string r; fmtDateTimeVal(m->timestamp, m->datetime_ms, r, m->tz_offset_min);
+      return r == s;
+    }
+    return false;
+  };
+  auto check = [&](std::string_view s) {
+    ASSERT(asvJSONInternal::toonLooksNumeric(s) == mLooksNumeric(s));
+    ASSERT(asvJSONInternal::toonIsJsonValue(s) == mIsJsonValue(s));
+    ASSERT(asvJSONInternal::toonValNeedsQuotes(s, false) == mNeedsQuotes(s, false));
+    ASSERT(asvJSONInternal::toonValNeedsQuotes(s, true) == mNeedsQuotes(s, true));
+    ASSERT_EQ(asvJSONInternal::toonQuoteVal(s, false), mNeedsQuotes(s, false) ? ("\"" + asvJSONInternal::toonJsonEscape(s) + "\"") : std::string(s));
+    ASSERT_EQ(asvJSONInternal::toonQuoteVal(s, true),  mNeedsQuotes(s, true)  ? ("\"" + asvJSONInternal::toonJsonEscape(s) + "\"") : std::string(s));
+    ASSERT(valRT(s));
+  };
+  for (int i = 0; i < 256; i++) { char c = (char)i; check(std::string_view(&c, 1)); }
+  const char* fixed[] = {
+    "", "a", "abc", "KEY", "key_name", "key-name", "key.name", "a.b.c",
+    " leading", "trailing ", "  ", "a b", "a\tb", "a\nb", "a\rb", "a\x01" "b", "a\x7f" "b",
+    "a,b", "a:b", "a#b", "a[b", "a]b", "a{b", "a}b", "a\"b", "a'b", "a\\b",
+    "0","1","-1","+1","42","-42","00","007","042","-042",
+    "0x10","0b101","1.","-.5","+.5","1.e5","1e","1e+","1e-","1.5","-1.5","+1.5",".5","5.",
+    "1e4","1E4","1e+4","1e-4","1.5e10","0.5","-0.5","1e400","1e308","1e309",
+    "true","false","null","TRUE","False","NULL","nan","inf","-inf",
+    "{a: 1}","[1,2","{}","[]","[1,2]","{\"k\":1}","2020-09-13","2020-09-13T07:32:00Z","07:32:00",
+    "ключ","ключ поле","aé","9223372036854775808","0.428571428571428554",
+    "a[3]","a[b]","x,y","x:y","x#y","-x","-","--","#c","#","a  b","x\ty",
+  };
+  for (auto s : fixed) check(std::string_view(s));
+  { const char n1[] = {'a', 0, 'b'}; check(std::string_view(n1, 3)); }
+  { const char n2[] = {0}; check(std::string_view(n2, 1)); }
+  std::mt19937_64 rng(218);
+  const unsigned char vocab[] = {
+    'a','b','_','.','0','1','9',' ',',',':','"',0x27,'[',']','{','}','#','-','+','e','E','\t','\n',0x01,0x7F,0x80,0xC3,0xA9,0x00
+  };
+  const int VN = (int)sizeof(vocab);
+  for (int it = 0; it < 30000; it++) {
+    int len = (int)(rng() % 10);
+    std::string s;
+    for (int j = 0; j < len; j++) s += (char)vocab[rng() % VN];
+    check(std::string_view(s));
+  }
+  for (int it = 0; it < 20000; it++) {
+    int len = (int)(rng() % 8);
+    std::string s;
+    for (int j = 0; j < len; j++) s += (char)(rng() & 0xFF);
+    check(std::string_view(s));
+  }
+}
+
 TEST(testDateTimeSentinelGuard) {
   // Wave 76: timegm's (time_t)-1 FAILURE SENTINEL. tryParseDateTime used to
   // accept every grammatically valid ISO string and store whatever timegm
@@ -54124,6 +54261,7 @@ RUN(testCsvTypeDetectModel);
 RUN(testDotenvKeyQuotingModel);
 RUN(testIniEscapeUnescapeModel);
 RUN(testJavaPropEscapeUnescapeModel);
+RUN(testToonScalarQuotingModel);
 RUN(testDateTimeSentinelGuard);
 RUN(testCppReaderEscapeSelfConsistency);
 RUN(testYamlDotFormFloats);
