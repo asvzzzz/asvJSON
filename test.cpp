@@ -30124,6 +30124,173 @@ TEST(testIniEscapeUnescapeModel) {
   }
 }
 
+TEST(testJavaPropEscapeUnescapeModel) {
+  // The Java properties escape/unescape model (formats/javaprop.hpp):
+  // javapropEscapeVal escapes leading whitespace (\ / \t), a final-position space
+  // (\ ), backslash, \t \n \r \f, and every C0 control + DEL as lowercase \uXXXX
+  // (>= 0x20 non-special bytes pass through raw); javapropEscapeKey additionally
+  // escapes every space, = : # !; javapropUnescape is the decoder (\t \n \r \f \\,
+  // \uXXXX with a high surrogate immediately followed by a low \uYYYY combined into
+  // a 4-byte codepoint, any other \x collapses to the bare character x). The model
+  // is pinned over every byte + a hostile table + random against independent
+  // models, the two inverse properties javapropUnescape(javapropEscapeVal(s))==s
+  // and javapropUnescape(javapropEscapeKey(s))==s are checked, and the end-to-end
+  // invariant is that a valid-UTF-8 value survives toJavaProp()->fromJavaProp()
+  // without being lost (JavaProp writes strings bare, so a value that looks like a
+  // number/bool/null/datetime is re-typed on read -- documented type inference).
+  auto mHexDigit = [](char c) {
+    if (c>='0'&&c<='9') return c-'0';
+    if (c>='a'&&c<='f') return c-'a'+10;
+    if (c>='A'&&c<='F') return c-'A'+10;
+    return -1;
+  };
+  auto mAppendCp = [](std::string& out, uint32_t cp) {
+    if (cp<0x80){ out+=(char)cp; return; }
+    if (cp<0x800){ out+=(char)(0xC0|(cp>>6)); out+=(char)(0x80|(cp&0x3F)); return; }
+    if (cp>=0xD800&&cp<=0xDFFF){ out+="\xEF\xBF\xBD"; return; }
+    if (cp<0x10000){ out+=(char)(0xE0|(cp>>12)); out+=(char)(0x80|((cp>>6)&0x3F)); out+=(char)(0x80|(cp&0x3F)); return; }
+    out+=(char)(0xF0|(cp>>18)); out+=(char)(0x80|((cp>>12)&0x3F)); out+=(char)(0x80|((cp>>6)&0x3F)); out+=(char)(0x80|(cp&0x3F));
+  };
+  auto mEscapeVal = [](std::string_view s) {
+    std::string out; size_t i = 0;
+    while (i < s.size() && (s[i]==' '||s[i]=='\t')) { out += (s[i]==' ')?"\\ ":"\\t"; i++; }
+    for (; i < s.size(); i++) {
+      char c = s[i];
+      switch (c) {
+        case '\\': out += "\\\\"; break;
+        case '\t': out += "\\t"; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\f': out += "\\f"; break;
+        case ' ':  out += (i+1==s.size())?"\\ ":" "; break;
+        default:
+          if ((unsigned char)c < 0x20 || c=='\x7f') { char b[8]; snprintf(b,sizeof b,"\\u%04x",(unsigned char)c); out += b; }
+          else out += c;
+      }
+    }
+    return out;
+  };
+  auto mEscapeKey = [](std::string_view s) {
+    std::string out;
+    for (char c : s) {
+      switch (c) {
+        case '\\': out += "\\\\"; break;
+        case '\t': out += "\\t"; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\f': out += "\\f"; break;
+        case ' ':  out += "\\ "; break;
+        case '=':  out += "\\="; break;
+        case ':':  out += "\\:"; break;
+        case '#':  out += "\\#"; break;
+        case '!':  out += "\\!"; break;
+        default:
+          if ((unsigned char)c < 0x20 || c=='\x7f') { char b[8]; snprintf(b,sizeof b,"\\u%04x",(unsigned char)c); out += b; }
+          else out += c;
+      }
+    }
+    return out;
+  };
+  auto mUnescape = [&](std::string_view s) {
+    std::string out; size_t i = 0;
+    while (i < s.size()) {
+      if (s[i]!='\\' || i+1>=s.size()) { out += s[i]; i++; continue; }
+      char e = s[i+1];
+      switch (e) {
+        case 't': out+='\t'; i+=2; break;
+        case 'n': out+='\n'; i+=2; break;
+        case 'r': out+='\r'; i+=2; break;
+        case 'f': out+='\f'; i+=2; break;
+        case '\\': out+='\\'; i+=2; break;
+        case 'u': {
+          if (i+6<=s.size()) {
+            uint32_t cp = 0; bool ok = true;
+            for (int k=0;k<4;k++){ int h=mHexDigit(s[i+2+k]); if(h<0){ok=false;break;} cp=(cp<<4)|(uint32_t)h; }
+            if (ok) {
+              if (cp>=0xD800&&cp<=0xDBFF && i+12<=s.size() && s[i+6]=='\\' && s[i+7]=='u') {
+                uint32_t lo = 0; bool ok2 = true;
+                for (int k=0;k<4;k++){ int h=mHexDigit(s[i+8+k]); if(h<0){ok2=false;break;} lo=(lo<<4)|(uint32_t)h; }
+                if (ok2 && lo>=0xDC00 && lo<=0xDFFF) {
+                  uint32_t cp2 = 0x10000+((cp-0xD800)<<10)+(lo-0xDC00);
+                  mAppendCp(out, cp2); i += 12; break;
+                }
+              }
+              mAppendCp(out, cp); i += 6; break;
+            }
+          }
+          out += 'u'; i += 2; break;
+        }
+        default: out += e; i += 2; break;
+      }
+    }
+    return out;
+  };
+  auto jsonEsc = [](std::string_view s) {
+    std::string o;
+    for (unsigned char c : s) {
+      if (c=='"'||c=='\\'){o+='\\';o+=(char)c;}
+      else if(c=='\n')o+="\\n"; else if(c=='\t')o+="\\t"; else if(c=='\r')o+="\\r";
+      else if(c=='\b')o+="\\b"; else if(c=='\f')o+="\\f";
+      else if(c<0x20){char b[8];snprintf(b,sizeof b,"\\u%04x",c);o+=b;}
+      else o+=(char)c;
+    }
+    return o;
+  };
+  auto valRT = [&](std::string_view sv) {
+    if (!isValidUTF8(reinterpret_cast<const uint8_t*>(sv.data()), sv.size())) return true;
+    std::string s(sv);
+    asvJSON src; if (!src.parse("{\"k\":\"" + jsonEsc(s) + "\"}")) return false;
+    std::string t; try { t = src.toJavaProp(); } catch (...) { return false; }
+    asvJSON back; if (!back.fromJavaProp(t)) return false;
+    asvJSONValue* m = back.get("k");
+    if (!m) return false;
+    if (m->type == asvJSONValue::STRING) return m->getStringView() == s;
+    return m->type == asvJSONValue::NULL_VAL || m->type == asvJSONValue::BOOL_VAL ||
+           m->type == asvJSONValue::INT || m->type == asvJSONValue::DOUBLE ||
+           m->type == asvJSONValue::DATETIME; // documented bare-literal type inference
+  };
+  auto check = [&](std::string_view s) {
+    ASSERT_EQ(asvJSONInternal::javapropEscapeVal(s), mEscapeVal(s));
+    ASSERT_EQ(asvJSONInternal::javapropEscapeKey(s), mEscapeKey(s));
+    ASSERT_EQ(asvJSONInternal::javapropUnescape(s), mUnescape(s));
+    ASSERT_EQ(asvJSONInternal::javapropUnescape(asvJSONInternal::javapropEscapeVal(s)), std::string(s));
+    ASSERT_EQ(asvJSONInternal::javapropUnescape(asvJSONInternal::javapropEscapeKey(s)), std::string(s));
+    ASSERT(valRT(s));
+  };
+  for (int i = 0; i < 256; i++) { char c = (char)i; check(std::string_view(&c, 1)); }
+  const char* fixed[] = {
+    "", "a", "abc", "KEY", "key_name", "key-name", "key.name", "a.b.c", "a\\b",
+    " leading", "trailing ", "  ", "  a", "a  ", "a b", "a\tb", "a\nb", "a\rb", "a\fb",
+    "a\x01" "b", "a\x7f" "b", "a=b", "a#b", "a!b", "a:b", "a:b:c", "a=b=c",
+    "123", "true", "false", "null", "NULL", "_", "1.5", "0x10", "007", "+5", ".5",
+    "2020-09-13T07:32:00Z", "1979-05-27T07:32:00Z", "2020-09-13", "07:32:00",
+    "nan", "inf", "-inf", "ключ", "ключ поле", "aé",
+    "\\u0041", "\\u0041b", "u0041", "\\", "\\\\", "\\t", "\\n", "\\r", "\\f", "\\u",
+    "\\uD83D\\uDE00", "\\uD83D", "\\uDC00", "\\x41", "\\ ", "a\\.b", "[a]",
+    "9223372036854775808", "0.428571428571428554", "\t", "#c", "!c", "=v", ":v",
+  };
+  for (auto s : fixed) check(std::string_view(s));
+  { const char n1[] = {'a', 0, 'b'}; check(std::string_view(n1, 3)); }
+  { const char n2[] = {0}; check(std::string_view(n2, 1)); }
+  std::mt19937_64 rng(217);
+  const unsigned char vocab[] = {
+    'a','b','_','.','0','1','9',' ','=','#','!',';',':','\\','t','f','n','u','\t','\n',0x01,0x7F,0x0C,'A','B','C',0x00
+  };
+  const int VN = (int)sizeof(vocab);
+  for (int it = 0; it < 30000; it++) {
+    int len = (int)(rng() % 10);
+    std::string s;
+    for (int j = 0; j < len; j++) s += (char)vocab[rng() % VN];
+    check(std::string_view(s));
+  }
+  for (int it = 0; it < 20000; it++) {
+    int len = (int)(rng() % 8);
+    std::string s;
+    for (int j = 0; j < len; j++) s += (char)(rng() & 0xFF);
+    check(std::string_view(s));
+  }
+}
+
 TEST(testDateTimeSentinelGuard) {
   // Wave 76: timegm's (time_t)-1 FAILURE SENTINEL. tryParseDateTime used to
   // accept every grammatically valid ISO string and store whatever timegm
@@ -53956,6 +54123,7 @@ RUN(testCsvEscapeInjectionModel);
 RUN(testCsvTypeDetectModel);
 RUN(testDotenvKeyQuotingModel);
 RUN(testIniEscapeUnescapeModel);
+RUN(testJavaPropEscapeUnescapeModel);
 RUN(testDateTimeSentinelGuard);
 RUN(testCppReaderEscapeSelfConsistency);
 RUN(testYamlDotFormFloats);
