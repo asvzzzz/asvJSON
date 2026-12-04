@@ -28305,6 +28305,77 @@ TEST(testUtf8ValidatorExhaustive) {
   }
 }
 
+TEST(testJsonEscapeUnescapeInverse) {
+  // appendJsonEscaped (core.hpp) and unescapeJsonString (detail/datetime.hpp)
+  // are the JSON string transport pair. The foundational invariant is that they
+  // are inverses: unescape(escape(S), allowNull=true) == S for EVERY byte
+  // string S. Probe sw198 (every single byte + 200k random hostile strings +
+  // the UTF-8 codepoint classes) reports 0 defects; this pins it.
+  auto roundTrip = [](const std::string& s) -> std::string {
+    std::string esc;
+    asvJSONInternal::appendJsonEscaped(esc, s);
+    // I2: the encoder never leaves a raw control byte, and a '"' only ever
+    // appears as the escaped \" (a '\' is the escape introducer).
+    for (size_t k = 0; k < esc.size(); k++) {
+      ASSERT((unsigned char)esc[k] >= 0x20);
+      if (esc[k] == '"') ASSERT(k > 0 && esc[k - 1] == '\\');
+    }
+    return asvJSONInternal::unescapeJsonString(esc, true);
+  };
+  // Every single byte survives the round trip.
+  for (int b = 0; b < 256; b++) {
+    std::string s(1, (char)b);
+    ASSERT(roundTrip(s) == s);
+  }
+  // Random hostile strings (control bytes, quotes, backslashes, high bytes).
+  std::mt19937_64 rng(12345);
+  for (int it = 0; it < 20000; it++) {
+    std::string s;
+    size_t n = rng() % 24;
+    for (size_t k = 0; k < n; k++) {
+      unsigned r = rng() % 100;
+      if (r < 30) s += (char)(rng() % 32);
+      else if (r < 45) s += '"';
+      else if (r < 60) s += '\\';
+      else if (r < 75) s += (char)(0x80 + rng() % 0x80);
+      else s += (char)(0x20 + rng() % 0x5F);
+    }
+    ASSERT(roundTrip(s) == s);
+  }
+  // appendUtf8Codepoint boundary classes are valid UTF-8, and a \uXXXX (or
+  // surrogate-pair) spelling of the same codepoint unescapes to that byte form.
+  const unsigned cps[] = { 0x1, 0x7F, 0x80, 0x7FF, 0x800, 0xFFF, 0x10000,
+                           0x10FFFF, 0xD7FF, 0xE000, 0x1F600 };
+  for (unsigned cp : cps) {
+    std::string u;
+    asvJSONInternal::appendUtf8Codepoint(u, cp);
+    ASSERT(asvJSONInternal::isValidUTF8(reinterpret_cast<const uint8_t*>(u.data()), u.size()));
+    char buf[16]; std::string esc;
+    if (cp < 0x10000) { std::snprintf(buf, sizeof buf, "\\u%04x", cp); esc = buf; }
+    else {
+      unsigned v = cp - 0x10000;
+      std::snprintf(buf, sizeof buf, "\\u%04x\\u%04x", 0xD800 + (v >> 10), 0xDC00 + (v & 0x3FF));
+      esc = buf;
+    }
+    ASSERT(asvJSONInternal::unescapeJsonString(esc, true) == u);
+  }
+  // A lone surrogate (high or low) is a named throw; a valid pair is not.
+  bool threw = false;
+  try { asvJSONInternal::unescapeJsonString("\\ud800", true); } catch (...) { threw = true; }
+  ASSERT(threw);
+  threw = false;
+  try { asvJSONInternal::unescapeJsonString("\\udc00", true); } catch (...) { threw = true; }
+  ASSERT(threw);
+  // Valid UTF-8 (Cyrillic + astral) passes through the encoder untouched.
+  {
+    std::string s = "\xD0\x9F\xd1\x80 \xf0\x9f\x98\x80";
+    std::string esc;
+    asvJSONInternal::appendJsonEscaped(esc, s);
+    ASSERT(esc == s);
+    ASSERT(asvJSONInternal::unescapeJsonString(esc, true) == s);
+  }
+}
+
 TEST(testDateTimeSentinelGuard) {
   // Wave 76: timegm's (time_t)-1 FAILURE SENTINEL. tryParseDateTime used to
   // accept every grammatically valid ISO string and store whatever timegm
@@ -52118,6 +52189,7 @@ RUN(testDirtyFlagAndKnobHygiene);
 RUN(testGetNestedEscapeForms);
 RUN(testLocaleIndependentNumbers);
 RUN(testUtf8ValidatorExhaustive);
+RUN(testJsonEscapeUnescapeInverse);
 RUN(testDateTimeSentinelGuard);
 RUN(testCppReaderEscapeSelfConsistency);
 RUN(testYamlDotFormFloats);
