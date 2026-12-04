@@ -3559,6 +3559,75 @@ TEST(testDiffSetFlagReplace) {
 	}
 }
 
+TEST(testMergePatchProperties) {
+	// Axis 57: wave 59 pinned merge == applyMergePatch on random pairs and the RFC
+	// 7396 null semantics; axis 25 made a yaml_set patch value opaque. Neither
+	// pinned the ALGEBRAIC properties. Equality is operator== (order-insensitive for
+	// OBJECT, flag-strict). Pin:
+	//   P1 order-insensitive result: merge(a,b) with b's keys reordered == merge(a,b)
+	//   P2 idempotence:              merge(merge(a,b), b) == merge(a,b)
+	//   P3 empty patch is identity:  merge(a,{}) == a
+	//   P4 merge == applyMergePatch  (on order-varied inputs)
+	//   P5 null-deletes still fire   (RFC 7396)
+	//   P6 set patch value stays opaque (axis 25) and survives idempotence
+	auto treeEq = [](const asvJSON& x, const asvJSON& y) -> bool {
+	  bool xa = x.getRoot() != nullptr, ya = y.getRoot() != nullptr;
+	  if (!xa || !ya) return xa == ya;
+	  return *x.getRoot() == *y.getRoot();
+	};
+	struct Row { const char* a; const char* b; const char* bReordered; };
+	const Row rows[] = {
+	  {R"({"a":1,"b":2})", R"({"b":9,"c":3})", R"({"c":3,"b":9})"},
+	  {R"({"n":{"x":1,"y":2}})", R"({"n":{"y":8,"z":3}})", R"({"n":{"z":3,"y":8}})"},
+	  {R"({"a":1,"del":2})", R"({"del":null,"add":5})", R"({"add":5,"del":null})"},
+	  {R"({"arr":[1,2,3]})", R"({"arr":[9]})", R"({"arr":[9]})"},
+	  {R"({"s":{"$set":["a"]}})", R"({"s":{"$set":["a","b"]}})", R"({"s":{"$set":["a","b"]}})"},
+	  {R"({"keep":1,"s":{"$set":["x"]}})", R"({"s":{"$set":["y","z"]}})", R"({"s":{"$set":["y","z"]}})"},
+	  {R"({"deep":{"a":{"b":1,"c":2}}})", R"({"deep":{"a":{"c":9,"d":3},"e":4}})", R"({"deep":{"e":4,"a":{"d":3,"c":9}}})"},
+	};
+	for (auto& r : rows) {
+	  asvJSON a, b, br;
+	  ASSERT(a.parse(r.a) && b.parse(r.b) && br.parse(r.bReordered));
+	  // P1: order-insensitive result
+	  asvJSON m1 = a, m2 = a;
+	  m1.merge(b); m2.merge(br);
+	  ASSERT(treeEq(m1, m2));
+	  // P2: idempotence
+	  asvJSON once = a; once.merge(b);
+	  asvJSON twice = once; twice.merge(b);
+	  ASSERT(treeEq(once, twice));
+	  // P3: empty patch is identity
+	  asvJSON empty; ASSERT(empty.parse("{}"));
+	  asvJSON id = a; id.merge(empty);
+	  ASSERT(treeEq(id, a));
+	  // P4: merge == applyMergePatch (returns a new document)
+	  asvJSON ap = a.applyMergePatch(b);
+	  ASSERT(treeEq(ap, m1));
+	  // P2 via applyMergePatch too
+	  asvJSON apt = ap.applyMergePatch(b);
+	  ASSERT(treeEq(apt, ap));
+	}
+	// P5: null-deletes fire (RFC 7396)
+	{
+	  asvJSON a, p;
+	  a.parse(R"({"a":1,"b":2})");
+	  p.parse(R"({"b":null})");
+	  a.merge(p);
+	  ASSERT(a.getRoot()->get("a") && !a.getRoot()->get("b"));
+	}
+	// P6: set patch value stays opaque through idempotence (axis 25)
+	{
+	  asvJSON a, p;
+	  a.parse(R"({"k":1})");
+	  p.parse(R"({"s":{"$set":["x","y"]}})");
+	  a.merge(p);
+	  auto* s = a.getRoot()->get("s");
+	  ASSERT(s && s->yaml_set);
+	  asvJSON a2 = a; a2.merge(p);
+	  ASSERT(treeEq(a, a2));
+	}
+}
+
 TEST(testValuesEqualAgreesWithOperatorEqual) {
 	// Two independent equality implementations: operator== (used by diff) and the free
 	// valuesEqual (used by applyPatch "test"). They must AGREE on every parser-
@@ -49951,6 +50020,7 @@ int main() {
 	RUN(testOperatorEqualEquivalence);
 	RUN(testDiffOrderInsensitiveConsistency);
 	RUN(testDiffSetFlagReplace);
+	RUN(testMergePatchProperties);
 	RUN(testValuesEqualAgreesWithOperatorEqual);
 	RUN(testSaxStreamChunkBoundaryDeterminism);
 	
