@@ -29210,6 +29210,182 @@ TEST(testXmlSanitizeNameModel) {
   }
 }
 
+TEST(testCppNameSanitizerModel) {
+  // cppIdent / cppPascal / cppSingular / cppIdentToken (cpp.hpp) turn a JSON key
+  // into a C++ identifier / PascalCase type name / singular element name / bare
+  // enum-variant token. cppIdent maps every non-ident byte to '_', empty -> the
+  // fallback, a leading non-start byte -> a '_' prefix, a keyword -> a '_'
+  // suffix, and a raw key past MAX_STRING_LEN throws "cpp: identifier too long".
+  // cppPascal splits on every non-ident char (incl '_') upper-casing each word
+  // head, then the same fallback/prefix/keyword/cap rules. cppSingular is the
+  // naive English singularizer (keep-list + ending rules). cppIdentToken is the
+  // bare-identifier predicate (<= 64 bytes). The C++ axes walked the reader and
+  // generator end-to-end; this pins the MODEL over every byte + random +
+  // idempotence + the cap.
+  auto mStart = [](unsigned char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+  };
+  auto mChar = [&](unsigned char c) { return mStart(c) || (c >= '0' && c <= '9'); };
+  auto mKw = [](std::string_view s) {
+    static const char* const kw[] = {
+      "alignas","alignof","and","and_eq","asm","auto","bitand","bitor","bool",
+      "break","case","catch","char","char16_t","char32_t","class","compl",
+      "concept","const","consteval","constexpr","constinit","const_cast",
+      "continue","co_await","co_return","co_yield","decltype","default","delete",
+      "do","double","dynamic_cast","else","enum","explicit","export","extern",
+      "false","float","for","friend","goto","if","inline","int","long","mutable",
+      "namespace","new","noexcept","not","not_eq","nullptr","operator","or",
+      "or_eq","private","protected","public","register","reinterpret_cast",
+      "requires","return","short","signed","sizeof","static","static_assert",
+      "static_cast","struct","switch","template","this","thread_local","throw",
+      "true","try","typedef","typeid","typename","union","unsigned","using",
+      "virtual","void","volatile","wchar_t","while","xor","xor_eq",
+      "int8_t","int16_t","int32_t","int64_t","uint8_t","uint16_t","uint32_t",
+      "uint64_t","size_t","time_t","ssize_t","final","import","module","override"
+    };
+    for (const char* k : kw) if (s == k) return true;
+    return false;
+  };
+  auto mIdent = [&](std::string_view raw, const char* fb) {
+    std::string out;
+    for (char ch : raw) { unsigned char c = (unsigned char)ch; out += mChar(c) ? ch : '_'; }
+    if (out.empty()) out = fb;
+    if (!mStart((unsigned char)out[0])) out.insert(out.begin(), '_');
+    if (mKw(out)) out += '_';
+    return out;
+  };
+  auto mPascal = [&](std::string_view raw, const char* fb) {
+    std::string out; bool up = true;
+    for (char ch : raw) {
+      unsigned char c = (unsigned char)ch;
+      if (mChar(c) && c != '_') {
+        if (up && c >= 'a' && c <= 'z') c = (unsigned char)(c - 'a' + 'A');
+        out += (char)c; up = false;
+      } else up = true;
+    }
+    if (out.empty()) out = fb;
+    if (!mStart((unsigned char)out[0])) out.insert(out.begin(), '_');
+    if (mKw(out)) out += '_';
+    return out;
+  };
+  auto mEnds = [](std::string_view w, std::string_view suf) {
+    return w.size() >= suf.size() && w.compare(w.size() - suf.size(), suf.size(), suf) == 0;
+  };
+  auto mSingular = [&](std::string w) {
+    static const char* const keep[] = {
+      "series","species","status","data","analysis","basis","crisis","news",
+      "means","index","matrix","vertex","appendix","alias","bias","yes","always",
+      "this","its","less","cross","address","process","access","class","glass",
+      "mass","boss","gas","bus"
+    };
+    std::string_view sv(w);
+    for (const char* k : keep) if (w == k) return w;
+    if (mEnds(sv,"sis")||mEnds(sv,"us")||mEnds(sv,"is")||mEnds(sv,"as")||mEnds(sv,"os")) return w;
+    if (w.size() > 1 && w.back()=='s' && w[w.size()-2]=='s') return w;
+    if (mEnds(sv,"ies")) return w.substr(0, w.size()-3) + "y";
+    if (mEnds(sv,"sses")) return w.substr(0, w.size()-2);
+    if (mEnds(sv,"ches")||mEnds(sv,"shes")||mEnds(sv,"xes")||mEnds(sv,"zes"))
+      return w.substr(0, w.size()-2);
+    if (w.size() > 1 && w.back()=='s' && w[w.size()-2]!='s') w.pop_back();
+    return w;
+  };
+  auto mToken = [&](std::string_view s) {
+    if (s.empty() || s.size() > 64) return false;
+    if (!mStart((unsigned char)s[0])) return false;
+    for (char ch : s) if (!mChar((unsigned char)ch)) return false;
+    return true;
+  };
+  auto validIdent = [&](std::string_view s) {
+    if (s.empty() || !mStart((unsigned char)s[0])) return false;
+    for (char ch : s) if (!mChar((unsigned char)ch)) return false;
+    return true;
+  };
+  auto check = [&](std::string_view s) {
+    std::string gi = asvJSONInternal::cppIdent(s, "field");
+    ASSERT_EQ(gi, mIdent(s, "field"));
+    ASSERT(validIdent(gi));
+    ASSERT(!mKw(gi));
+    ASSERT_EQ(asvJSONInternal::cppIdent(gi, "field"), gi);  // idempotent
+    std::string gp = asvJSONInternal::cppPascal(s, "Type");
+    ASSERT_EQ(gp, mPascal(s, "Type"));
+    ASSERT(validIdent(gp));
+    ASSERT(!mKw(gp));
+    ASSERT_EQ(asvJSONInternal::cppPascal(gp, "Type"), gp);  // idempotent
+    ASSERT_EQ(asvJSONInternal::cppSingular(std::string(s)), mSingular(std::string(s)));
+    ASSERT(asvJSONInternal::cppIdentToken(s) == mToken(s));
+  };
+  for (int i = 0; i < 256; i++) { char c = (char)i; check(std::string_view(&c, 1)); }
+  const char* fixed[] = {
+    "", "field", "name", "int", "class", "new", "true", "false", "nullptr",
+    "int32_t", "size_t", "final", "override", "not_eq", "co_await",
+    "thread_local", "static_cast", "_", "__", "1", "9x", "123", "a-b", "a b",
+    "a.b", "a/b", "k[0]", "@x", "a\tb", "a\nb", "foo_bar", "foo-bar", "foo bar",
+    "getHTTPResponse", "XMLData", "a1b", "1abc", "a_b_c", "ключ", "a\x01" "b",
+    "x\xff", "a|b", "a,b", "items", "cities", "classes", "boxes", "addresses",
+    "series", "analysis", "bus", "basis", "gas", "atlas", "ideas", "areas",
+    "houses", "buses", "status", "data", "index", "matrix", "alias", "process",
+    "access", "glass", "mass", "boss", "cross", "yes", "this", "less", "its",
+    "news", "means", "crisis", "vertex", "appendix", "bias", "always", "sses",
+    "ies", "ches", "shes", "xes", "zes", "s", "ss", "a", "ab", "x", "1s", "us",
+    "os", "as", "is", "a__b", "_1", "_x", "9", "-", "--", "a-b-c", "UPPER",
+    "lower", "MiXeD", "a b c d", "field_", "field__", "int_", "not", "and", "or",
+    "xor", "compl", "sizeof", "delete",
+  };
+  for (auto s : fixed) check(std::string_view(s));
+  { const char n1[] = {'a', 0, 'b'}; check(std::string_view(n1, 3)); }
+  { const char n2[] = {0}; check(std::string_view(n2, 1)); }
+  { const char n3[] = {'1', 0}; check(std::string_view(n3, 2)); }
+  std::mt19937_64 rng(210);
+  const unsigned char vocab[] = {
+    'a','b','c','X','Y','Z','_','0','1','9',' ','-','.','/','[',']','@','|',',',
+    ';','\t','\n',0x01,0x80,0xC3,0xA9,0xFF,0x00
+  };
+  const int VN = (int)sizeof(vocab);
+  for (int it = 0; it < 30000; it++) {
+    int len = (int)(rng() % 12);
+    std::string s;
+    for (int j = 0; j < len; j++) s += (char)vocab[rng() % VN];
+    check(std::string_view(s));
+  }
+  for (int it = 0; it < 20000; it++) {
+    int len = (int)(rng() % 10);
+    std::string s;
+    for (int j = 0; j < len; j++) s += (char)(rng() & 0xFF);
+    check(std::string_view(s));
+  }
+  // Length cap: the check is on the RAW key size (fromCpp rejects an identifier
+  // past MAX_STRING_LEN, so the generator must not emit one). Exactly MAX
+  // passes, +1 throws the named error, for both cppIdent and cppPascal.
+  {
+    std::string big(asvJSONValue::MAX_STRING_LEN + 1, 'a');
+    bool threw = false;
+    try { asvJSONInternal::cppIdent(big, "f"); }
+    catch (const asvJSONError& e) { threw = true; ASSERT_EQ(std::string(e.what()), std::string("cpp: identifier too long")); }
+    ASSERT(threw);
+    threw = false;
+    try { asvJSONInternal::cppPascal(big, "T"); }
+    catch (const asvJSONError& e) { threw = true; ASSERT_EQ(std::string(e.what()), std::string("cpp: identifier too long")); }
+    ASSERT(threw);
+    std::string ok(asvJSONValue::MAX_STRING_LEN, 'a');
+    bool ok2 = true;
+    try { asvJSONInternal::cppIdent(ok, "f"); asvJSONInternal::cppPascal(ok, "T"); }
+    catch (...) { ok2 = false; }
+    ASSERT(ok2);
+  }
+  // End-to-end: the sanitized name appears in the generated C++ code.
+  {
+    const char* e2e[] = {"name", "a-b", "1st", "class", "k[0]", "a b", "ключ", "items", "@x"};
+    for (auto k : e2e) {
+      asvJSON j;
+      j.putInt(k, 7);
+      std::string code;
+      try { code = j.toCpp(); } catch (...) { continue; }
+      std::string want = asvJSONInternal::cppIdent(k, "field");
+      ASSERT(code.find(want) != std::string::npos);
+    }
+  }
+}
+
 TEST(testDateTimeSentinelGuard) {
   // Wave 76: timegm's (time_t)-1 FAILURE SENTINEL. tryParseDateTime used to
   // accept every grammatically valid ISO string and store whatever timegm
@@ -53035,6 +53211,7 @@ RUN(testRegexSplitModel);
 RUN(testDateTimeFmtParseInverse);
 RUN(testMakeDateTimeNormalization);
 RUN(testXmlSanitizeNameModel);
+RUN(testCppNameSanitizerModel);
 RUN(testDateTimeSentinelGuard);
 RUN(testCppReaderEscapeSelfConsistency);
 RUN(testYamlDotFormFloats);
