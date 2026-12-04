@@ -3628,6 +3628,93 @@ TEST(testMergePatchProperties) {
 	}
 }
 
+TEST(testBinarySpecialTypeIdentity) {
+	// Axis 58: wave 90 pinned special-type transport through the patch TEXT, axes
+	// 15/20 pinned $set/float32 transport, but neither pinned the per-format
+	// special-type TYPE table for the five BINARY formats directly. Each format has
+	// a documented type each special node decodes back to (lossless or a named
+	// degradation). Pin the table + the byte fixed point.
+	auto encMP = [](asvJSON& j, std::string& o){ auto w = j.toMessagePack(); o.assign((const char*)w.data(), w.size()); };
+	auto encCB = [](asvJSON& j, std::string& o){ auto w = j.toCBOR(); o.assign((const char*)w.data(), w.size()); };
+	auto encUB = [](asvJSON& j, std::string& o){ auto w = j.toUBJSON(); o.assign((const char*)w.data(), w.size()); };
+	auto encBS = [](asvJSON& j, std::string& o){ auto w = j.toBSON(); o.assign((const char*)w.data(), w.size()); };
+	auto encBE = [](asvJSON& j, std::string& o){ o = j.toBencode(); };
+	auto decMP = [](asvJSON& j, const std::string& s){ j.fromMessagePack((const uint8_t*)s.data(), s.size()); };
+	auto decCB = [](asvJSON& j, const std::string& s){ j.fromCBOR((const uint8_t*)s.data(), s.size()); };
+	auto decUB = [](asvJSON& j, const std::string& s){ j.fromUBJSON((const uint8_t*)s.data(), s.size()); };
+	auto decBS = [](asvJSON& j, const std::string& s){ j.fromBSON((const uint8_t*)s.data(), s.size()); };
+	auto decBE = [](asvJSON& j, const std::string& s){ j.fromBencode(s); };
+	using TV = asvJSONValue::Type;
+	auto roundTrip = [](const char* key, std::unique_ptr<asvJSONValue> v,
+	                    void(*enc)(asvJSON&,std::string&), void(*dec)(asvJSON&,const std::string&)) -> asvJSON {
+	  asvJSON src; src.setRoot(asvJSONValue::makeObject());
+	  src.getRoot()->obj->emplace(std::string(key), std::move(v));
+	  std::string wire; enc(src, wire);
+	  asvJSON out; dec(out, wire); return out;
+	};
+	// BINARY: msgpack/cbor/ubjson/bson keep BINARY (payload byte-exact); bencode has
+	// no binary type, a valid-UTF-8 byte string decodes as STRING (documented).
+	{
+	  auto mk = []{ return asvJSONValue::makeBinary(reinterpret_cast<const uint8_t*>("\x01\x02\x03\x04"), 4); };
+	  std::vector<uint8_t> want{0x01,0x02,0x03,0x04};
+	  { asvJSON o = roundTrip("b", mk(), encMP, decMP); auto* n = o.getRoot()->get("b"); ASSERT(n && n->type == TV::BINARY && n->bin_data == want); }
+	  { asvJSON o = roundTrip("b", mk(), encCB, decCB); auto* n = o.getRoot()->get("b"); ASSERT(n && n->type == TV::BINARY && n->bin_data == want); }
+	  { asvJSON o = roundTrip("b", mk(), encUB, decUB); auto* n = o.getRoot()->get("b"); ASSERT(n && n->type == TV::BINARY && n->bin_data == want); }
+	  { asvJSON o = roundTrip("b", mk(), encBS, decBS); auto* n = o.getRoot()->get("b"); ASSERT(n && n->type == TV::BINARY && n->bin_data == want); }
+	  { asvJSON o = roundTrip("b", mk(), encBE, decBE); auto* n = o.getRoot()->get("b"); ASSERT(n && n->type == TV::STRING); }
+	}
+	// DATETIME: msgpack/cbor lossless (cbor drops tz offset, keeps the instant);
+	// ubjson -> DOUBLE; bencode -> integer seconds -> INT.
+	{
+	  auto mk = []{ return asvJSONValue::makeDateTime(1700000000, 123, 300); };
+	  ASSERT(roundTrip("d", mk(), encMP, decMP).getRoot()->get("d")->type == TV::DATETIME);
+	  { asvJSON o = roundTrip("d", mk(), encCB, decCB); auto* n = o.getRoot()->get("d"); ASSERT(n->type == TV::DATETIME && n->timestamp == 1700000000); }
+	  ASSERT(roundTrip("d", mk(), encUB, decUB).getRoot()->get("d")->type == TV::DOUBLE);
+	  ASSERT(roundTrip("d", mk(), encBE, decBE).getRoot()->get("d")->type == TV::INT);
+	}
+	// OBJECTID: msgpack/cbor/bson lossless (BSON has a native ObjectId); ubjson -> BINARY.
+	{
+	  auto mk = []{ return asvJSONValue::makeObjectId(std::string_view("0123456789ab", 12)); };
+	  ASSERT(roundTrip("o", mk(), encMP, decMP).getRoot()->get("o")->type == TV::OBJECTID);
+	  ASSERT(roundTrip("o", mk(), encCB, decCB).getRoot()->get("o")->type == TV::OBJECTID);
+	  ASSERT(roundTrip("o", mk(), encBS, decBS).getRoot()->get("o")->type == TV::OBJECTID);
+	  ASSERT(roundTrip("o", mk(), encUB, decUB).getRoot()->get("o")->type == TV::BINARY);
+	}
+	// CUSTOM_TAG: msgpack/cbor lossless (name + nested value); ubjson -> null;
+	// bson throws (no representation).
+	{
+	  auto mk = []{
+	    auto t = std::make_unique<asvJSONValue>();
+	    t->type = TV::CUSTOM_TAG; t->str_data = "tag"; t->custom_value = asvJSONValue::makeInt(42);
+	    return t;
+	  };
+	  { asvJSON o = roundTrip("c", mk(), encMP, decMP); auto* n = o.getRoot()->get("c");
+	    ASSERT(n && n->type == TV::CUSTOM_TAG && n->str_data == "tag" && n->custom_value && n->custom_value->num == 42); }
+	  { asvJSON o = roundTrip("c", mk(), encCB, decCB); auto* n = o.getRoot()->get("c");
+	    ASSERT(n && n->type == TV::CUSTOM_TAG && n->str_data == "tag"); }
+	  ASSERT(roundTrip("c", mk(), encUB, decUB).getRoot()->get("c")->type == TV::NULL_VAL);
+	  bool threw = false;
+	  try {
+	    asvJSON src; src.setRoot(asvJSONValue::makeObject());
+	    src.getRoot()->obj->emplace("c", mk()); src.toBSON();
+	  } catch (const asvJSONError&) { threw = true; }
+	  ASSERT(threw);
+	}
+	// byte fixed point enc(dec(enc(t))) == enc(t) for a lossless msgpack tree
+	{
+	  asvJSON src; src.setRoot(asvJSONValue::makeObject());
+	  auto* r = src.getRoot();
+	  r->obj->emplace("i", asvJSONValue::makeInt(7));
+	  r->obj->emplace("s", asvJSONValue::makeString("hi", 2));
+	  r->obj->emplace("b", asvJSONValue::makeBinary(reinterpret_cast<const uint8_t*>("\x0a\x0b"), 2));
+	  r->obj->emplace("d", asvJSONValue::makeDateTime(1000, 5, 0));
+	  auto e1 = src.toMessagePack();
+	  asvJSON mid; mid.fromMessagePack(e1.data(), e1.size());
+	  auto e2 = mid.toMessagePack();
+	  ASSERT(e1 == e2);
+	}
+}
+
 TEST(testValuesEqualAgreesWithOperatorEqual) {
 	// Two independent equality implementations: operator== (used by diff) and the free
 	// valuesEqual (used by applyPatch "test"). They must AGREE on every parser-
@@ -50021,6 +50108,7 @@ int main() {
 	RUN(testDiffOrderInsensitiveConsistency);
 	RUN(testDiffSetFlagReplace);
 	RUN(testMergePatchProperties);
+	RUN(testBinarySpecialTypeIdentity);
 	RUN(testValuesEqualAgreesWithOperatorEqual);
 	RUN(testSaxStreamChunkBoundaryDeterminism);
 	
