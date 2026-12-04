@@ -4768,6 +4768,76 @@ TEST(testPutBinChunked) {
 	}
 }
 
+TEST(testBinChunkedGeometry) {
+	// sw188 covered round-trip/clamp/replace. Pin the GEOMETRY and the
+	// reader's tolerance: each chunk is a STRING whose length is a multiple
+	// of 4 and every chunk but the last is exactly 4*bytes_per_chunk/3 chars;
+	// a corrupted (non-base64) chunk is SKIPPED while good neighbours survive;
+	// BINARY chunks concatenate raw; a missing key or a non-array value reads
+	// back empty.
+	auto keys = [](asvJSON& j, const char* k) { return j.getBinChunked(k); };
+	// (1) geometry: chunk_size 76 -> bytes_per_chunk 57, full chunks 76 chars
+	{
+		std::vector<uint8_t> data(200);
+		for (size_t i = 0; i < 200; i++) data[i] = static_cast<uint8_t>(i);
+		asvJSON j;
+		ASSERT(j.putBinChunked("k", data.data(), data.size(), 76));
+		size_t bpc = (76 / 4) * 3;            // 57
+		const asvJSONValue* arr = j.getRoot()->get("k");
+		ASSERT(arr && arr->type == asvJSONValue::ARRAY);
+		ASSERT_EQ(arr->size(), (200U + bpc - 1) / bpc);
+		for (size_t i = 0; i < arr->size(); i++) {
+			const asvJSONValue* c = arr->get(i);
+			ASSERT(c->type == asvJSONValue::STRING);
+			ASSERT_EQ(c->getStringLen() % 4, 0U);
+			if (i + 1 < arr->size()) ASSERT_EQ(c->getStringLen(), 76U);
+		}
+		ASSERT(keys(j, "k") == data);
+	}
+	// (2) chunk_size < 4 clamps to 4 -> bytes_per_chunk 3
+	{
+		std::vector<uint8_t> data(10, 0xAB);
+		asvJSON j;
+		ASSERT(j.putBinChunked("k", data.data(), data.size(), 1));
+		const asvJSONValue* arr = j.getRoot()->get("k");
+		ASSERT(arr && arr->type == asvJSONValue::ARRAY);
+		ASSERT_EQ(arr->size(), 4U); // ceil(10/3)
+		for (size_t i = 0; i < arr->size(); i++) ASSERT_EQ(arr->get(i)->getStringLen() % 4, 0U);
+		ASSERT(keys(j, "k") == data);
+	}
+	// (3) a corrupted chunk is skipped, good neighbours survive
+	{
+		asvJSON j;
+		auto arr = asvJSONValue::makeArray();
+		arr->arr->emplace_back(asvJSONValue::makeString("QUJD", 4)); // "ABC"
+		arr->arr->emplace_back(asvJSONValue::makeString("!!!!", 4)); // not base64 -> skipped
+		arr->arr->emplace_back(asvJSONValue::makeString("REVG", 4)); // "DEF"
+		j.setRoot(asvJSONValue::makeObject());
+		j.getRoot()->obj->emplace("k", std::move(arr));
+		std::vector<uint8_t> want{ 'A','B','C','D','E','F' };
+		ASSERT(keys(j, "k") == want);
+	}
+	// (4) BINARY chunks concatenate raw
+	{
+		asvJSON j;
+		auto arr = asvJSONValue::makeArray();
+		uint8_t a[2] = { 1, 2 }, b[2] = { 3, 4 };
+		arr->arr->emplace_back(asvJSONValue::makeBinary(a, 2));
+		arr->arr->emplace_back(asvJSONValue::makeBinary(b, 2));
+		j.setRoot(asvJSONValue::makeObject());
+		j.getRoot()->obj->emplace("k", std::move(arr));
+		std::vector<uint8_t> want{ 1, 2, 3, 4 };
+		ASSERT(keys(j, "k") == want);
+	}
+	// (5) missing key / non-array value -> empty
+	{
+		asvJSON j;
+		j.putString("x", "hi");
+		ASSERT(j.getBinChunked("missing").empty());
+		ASSERT(j.getBinChunked("x").empty()); // not an array
+	}
+}
+
 TEST(testGetKeys) {
 	asvJSON json;
 	json.parse(std::string("{}"));
@@ -51031,6 +51101,7 @@ int main() {
 	
 	std::cout << "\n--- BinChunked Tests ---\n";
 	RUN(testPutBinChunked);
+	RUN(testBinChunkedGeometry);
 	
 	std::cout << "\n--- Comment Parsing Tests ---\n";
 	RUN(testParseComments);
