@@ -29652,6 +29652,82 @@ TEST(testTomlEscapeKeyModel) {
   }
 }
 
+TEST(testCsvEscapeInjectionModel) {
+  // The CSV field-quoting + formula-injection model (formats/csv.hpp):
+  // csvEscape(s, forceQuote, injectionTarget) quotes a cell when forced or when it
+  // holds , " \n \r (interior " doubled); otherwise, when injectionTarget and the
+  // cell LEADS with = + - @, it prefixes a single guard apostrophe (bare, not
+  // quoted) so spreadsheets treat it as text; a cell that already starts with a
+  // guard apostrophe ("'=" etc.) is quoted instead so csvStripInjection cannot eat
+  // the apostrophe on decode; everything else is emitted bare. csvStripInjection
+  // removes a leading guard apostrophe. The model is pinned over every byte + a
+  // hostile table + random for all four (forceQuote, injectionTarget) combinations,
+  // and the single-cell invariant is that csvEscape -> csvSplitLineQ recovers the
+  // original (the text directly when quoted, after csvStripInjection when bare).
+  auto isGuard = [](char c) { return c=='='||c=='+'||c=='-'||c=='@'; };
+  auto mEscape = [&](std::string_view s, bool forceQuote, bool inj) {
+    bool need = forceQuote;
+    if (!need) for (char c : s) if (c==','||c=='"'||c=='\n'||c=='\r') { need = true; break; }
+    if (!need) {
+      if (inj && !s.empty() && isGuard(s[0])) return "'" + std::string(s);
+      if (inj && s.size() >= 2 && s[0]=='\'' && isGuard(s[1])) need = true;
+      else return std::string(s);
+    }
+    std::string out = "\"";
+    for (char c : s) { if (c=='"') out += "\"\""; else out += c; }
+    out += '"'; return out;
+  };
+  auto mStrip = [&](std::string_view s) {
+    if (s.size() >= 2 && s[0]=='\'' && isGuard(s[1])) return std::string(s.substr(1));
+    return std::string(s);
+  };
+  auto cellRT = [&](std::string_view s) {
+    std::string f = asvJSONInternal::csvEscape(s, false, true);
+    auto fields = asvJSONInternal::csvSplitLineQ(f);
+    if (fields.size() != 1) return false;
+    if (fields[0].second) return fields[0].first == std::string(s); // quoted: text verbatim
+    return mStrip(fields[0].first) == std::string(s);               // bare: strip the guard
+  };
+  auto check = [&](std::string_view s) {
+    ASSERT_EQ(asvJSONInternal::csvEscape(s, false, true),  mEscape(s, false, true));
+    ASSERT_EQ(asvJSONInternal::csvEscape(s, true,  true),  mEscape(s, true,  true));
+    ASSERT_EQ(asvJSONInternal::csvEscape(s, false, false), mEscape(s, false, false));
+    ASSERT_EQ(asvJSONInternal::csvEscape(s, true,  false), mEscape(s, true,  false));
+    ASSERT_EQ(asvJSONInternal::csvStripInjection(s), mStrip(s));
+    ASSERT(cellRT(s));
+  };
+  for (int i = 0; i < 256; i++) { char c = (char)i; check(std::string_view(&c, 1)); }
+  const char* fixed[] = {
+    "", "a", "abc", "hello world", " leading", "trailing ", "a,b", "a\"b", "a\nb", "a\rb",
+    "a,b\n\"c\"", "say \"hi\"", "line1\nline2", "trailing\n", "\nleading",
+    "=cmd", "+cmd", "-cmd", "@cmd", "'=x", "'+x", "'-x", "'@x", "'", "'a", "''",
+    "=+ -@", "-", "--", "+", "++", "@", "@@=", "=1+2", "1,2", "1.5", "true", "null",
+    "ключ", "ключ поле", "aé", "a\x01" "b", "a\tb", "a;b", "a|b",
+    "\"", "\"\"", "\"a\"", "a\"\"b", ",,,", ",a,", "a,,b", "\n", "\r\n", "x\r\ny",
+    "='=x", "'=+x", "@'x", "=-1", "+1e5",
+  };
+  for (auto s : fixed) check(std::string_view(s));
+  { const char n1[] = {'a', 0, 'b'}; check(std::string_view(n1, 3)); }
+  { const char n2[] = {0}; check(std::string_view(n2, 1)); }
+  std::mt19937_64 rng(213);
+  const unsigned char vocab[] = {
+    'a','b','_','0','1','9',' ',',','"',0x0A,0x0D,'=','+','-','@','\'','\\',';','\t',0x01,0x7F,0x80,0xC3,0xA9,0x00
+  };
+  const int VN = (int)sizeof(vocab);
+  for (int it = 0; it < 30000; it++) {
+    int len = (int)(rng() % 10);
+    std::string s;
+    for (int j = 0; j < len; j++) s += (char)vocab[rng() % VN];
+    check(std::string_view(s));
+  }
+  for (int it = 0; it < 20000; it++) {
+    int len = (int)(rng() % 8);
+    std::string s;
+    for (int j = 0; j < len; j++) s += (char)(rng() & 0xFF);
+    check(std::string_view(s));
+  }
+}
+
 TEST(testDateTimeSentinelGuard) {
   // Wave 76: timegm's (time_t)-1 FAILURE SENTINEL. tryParseDateTime used to
   // accept every grammatically valid ISO string and store whatever timegm
@@ -53480,6 +53556,7 @@ RUN(testXmlSanitizeNameModel);
 RUN(testCppNameSanitizerModel);
 RUN(testYamlScalarQuotingModel);
 RUN(testTomlEscapeKeyModel);
+RUN(testCsvEscapeInjectionModel);
 RUN(testDateTimeSentinelGuard);
 RUN(testCppReaderEscapeSelfConsistency);
 RUN(testYamlDotFormFloats);
