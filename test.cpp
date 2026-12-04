@@ -43686,6 +43686,61 @@ TEST(testJSONPathSpecialTypes) {
 	}
 }
 
+TEST(testJSONPathSetTraversal) {
+  // Axis 74: a yaml_set OBJECT ({"$set":["a","b","c"]} -> 3 null-valued members)
+  // is NOT opaque like the special types (axis 73): it is a real OBJECT, so the
+  // path engine traverses it - length() is the member count, the wildcard and
+  // member access reach the null members, descendant finds it, filters see the
+  // nulls. jpDeepEqImpl's OBJECT branch requires matching yaml_set (axis 30), so
+  // a set equals a set with the same members but NOT a plain map with the same
+  // members. Every filter test hosts its target as an ARRAY element so @ binds
+  // to the object (a filter over an OBJECT root iterates member VALUES).
+  asvJSON j;
+  ASSERT(j.parse(std::string_view(
+      R"([{"s":{"$set":["a","b","c"]},"m":{"a":null,"b":null,"c":null},"arr":[{"$set":["x"]}],"n":{"$set":[1,2]}}])")));
+  const asvJSONValue* o = j.getRoot()->get(0);
+  ASSERT(o->get("s")->yaml_set);
+  ASSERT(!o->get("m")->yaml_set);
+  ASSERT(!o->get("n")->yaml_set);  // $set with non-strings stays a plain object
+  // length() = member count (3 null-valued keys)
+  ASSERT(j.query("$[0].s.length()").size() == 1);
+  const asvJSONValue* lv = j.query("$[0].s.length()").front();
+  ASSERT(lv->type == asvJSONValue::INT && lv->num == 3);
+  // wildcard iterates the 3 null members; member access reaches a null member
+  ASSERT(j.query("$[0].s[*]").size() == 3);
+  ASSERT(j.query("$[0].s.a").size() == 1);
+  ASSERT(j.query("$[0]['s']['b']").size() == 1);
+  // every member is null -> @ == null matches all 3
+  ASSERT(j.query("$[0].s[?@ == null]").size() == 3);
+  // descendant finds the set member; the set node is truthy; count() is 1
+  ASSERT(j.query("$..s").size() == 1);
+  ASSERT(j.query("$[?@.s]").size() == 1);
+  ASSERT(j.query("$[?count(@.s) == 1]").size() == 1);
+  // a set is NOT equal to a plain map with the same members (yaml_set flag strict)
+  ASSERT(j.query("$[?@.s == @.m]").size() == 0);
+  ASSERT(j.query("$[?@.s != @.m]").size() == 1);
+  // the nested set inside arr is traversable too
+  ASSERT(j.query("$[0].arr[0].x").size() == 1);
+  // a pair host so a filter binds @ to the {l,r} object
+  auto pair = [](const char* l, const char* r) {
+    asvJSON p; std::string s = std::string("[{\"pair\":[{\"l\":") + l + ",\"r\":" + r + "}]}]";
+    bool ok = p.parse(std::string_view(s)); ASSERT(ok); return p;
+  };
+  ASSERT(pair(R"({"$set":["a","b"]})", R"({"$set":["a","b"]})").query("$[0].pair[?@.l == @.r]").size() == 1);
+  ASSERT(pair(R"({"$set":["a","b"]})", R"({"a":null,"b":null})").query("$[0].pair[?@.l == @.r]").size() == 0);
+  ASSERT(pair(R"({"$set":["a","b"]})", R"({"a":null,"b":null})").query("$[0].pair[?@.l != @.r]").size() == 1);
+  ASSERT(pair(R"({"$set":["a","b"]})", R"({"$set":["a","c"]})").query("$[0].pair[?@.l == @.r]").size() == 0);
+  // an EMPTY set {"$set":[]} is an OBJECT with 0 members: length()==0, wildcard empty, still truthy
+  {
+    asvJSON e; ASSERT(e.parse(std::string_view(R"([{"e":{"$set":[]}}])")));
+    ASSERT(e.getRoot()->get(0)->get("e")->yaml_set);
+    const asvJSONValue* el = e.query("$[0].e.length()").empty() ? nullptr : e.query("$[0].e.length()").front();
+    ASSERT(el && el->type == asvJSONValue::INT && el->num == 0);
+    ASSERT(e.query("$[0].e[*]").size() == 0);
+    ASSERT(e.query("$[?@.e]").size() == 1);
+  }
+}
+
 TEST(testJSONPathFilterDifferential) {
 	asvJSON doc;
 	ASSERT(doc.parse(std::string_view(R"([{"obj":{"x":"y"},"arr":[2,3]}])")));
@@ -51851,6 +51906,7 @@ RUN(testSchemaJsonPointerRefs);
 	RUN(testJSONPathSpecMatrix);
 	RUN(testJSONPathIdentityFlagFilters);
 	RUN(testJSONPathSpecialTypes);
+	RUN(testJSONPathSetTraversal);
 	RUN(testJSONPathFilterDifferential);
 	RUN(testSetTransportMatrix);
 	RUN(testADEEncoderMatrix);
