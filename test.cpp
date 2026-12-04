@@ -1206,6 +1206,66 @@ TEST(testSerializeRoundTripMatrix) {
 	}
 }
 
+TEST(testSerializeNestedTransport) {
+	// Axis 69: the serialize->parse transport at NESTED positions. Axis 37 walked
+	// each node type at ONE level under {"v":...}; diff()/applyPatch()/merge() rely
+	// on TYPE + IDENTITY surviving at ARBITRARY nesting. Place each identity-bearing
+	// flag and a few special types at four positions (array element, object member,
+	// array-in-object, object-in-array) and pin: parses, type preserved,
+	// valuesEqual to source, byte fixed point. No library change - it already holds.
+	auto mkRaw = []() {
+	  auto v = asvJSONValue::makeStringView("18446744073709551615");
+	  v->raw_number = true; return v; };
+	auto mkSet = []() {
+	  auto o = asvJSONValue::makeObject(); o->yaml_set = true;
+	  o->obj->emplace("a", asvJSONValue::makeNull());
+	  o->obj->emplace("b", asvJSONValue::makeNull()); return o; };
+	auto mkCt = []() {
+	  auto ct = std::make_unique<asvJSONValue>(); ct->type = asvJSONValue::CUSTOM_TAG;
+	  ct->str_data = "mytag"; ct->custom_value = asvJSONValue::makeInt(42); return ct; };
+	// shape: 0=[node] 1={"k":node} 2={"a":[node]} 3=[{"k":node}]
+	auto round = [&](std::unique_ptr<asvJSONValue> node, asvJSONValue::Type want, int shape) {
+	  std::unique_ptr<asvJSONValue> src = cloneValue(node.get());
+	  std::unique_ptr<asvJSONValue> root;
+	  if (shape == 0) { auto a = asvJSONValue::makeArray(); a->arr->emplace_back(std::move(node)); root = std::move(a); }
+	  else if (shape == 1) { auto o = asvJSONValue::makeObject(); o->obj->emplace("k", std::move(node)); root = std::move(o); }
+	  else if (shape == 2) { auto a = asvJSONValue::makeArray(); a->arr->emplace_back(std::move(node));
+	    auto o = asvJSONValue::makeObject(); o->obj->emplace("a", std::move(a)); root = std::move(o); }
+	  else { auto o = asvJSONValue::makeObject(); o->obj->emplace("k", std::move(node));
+	    auto a = asvJSONValue::makeArray(); a->arr->emplace_back(std::move(o)); root = std::move(a); }
+	  std::string text; root->serialize(text, true);
+	  asvJSON p; ASSERT(p.parse(std::string_view(text)));
+	  const asvJSONValue* got = p.getRoot();
+	  if (shape == 0) got = got->get(size_t(0));
+	  else if (shape == 1) got = got->get("k");
+	  else if (shape == 2) got = got->get("a")->get(size_t(0));
+	  else got = got->get(size_t(0))->get("k");
+	  ASSERT(got && got->type == want);
+	  ASSERT(valuesEqual(got, src.get()));
+	  std::string text2; p.getRoot()->serialize(text2, true);
+	  ASSERT(text2 == text);
+	};
+	for (int shape = 0; shape < 4; ++shape) {
+	  round(mkRaw(), asvJSONValue::STRING, shape);
+	  round(mkSet(), asvJSONValue::OBJECT, shape);
+	  round(asvJSONValue::makeBinary(reinterpret_cast<const uint8_t*>("a\0b"), 3), asvJSONValue::BINARY, shape);
+	  round(asvJSONValue::makeDateTime(1700000000, 123, 300), asvJSONValue::DATETIME, shape);
+	  round(mkCt(), asvJSONValue::CUSTOM_TAG, shape);
+	}
+	// the flags themselves survive the nested transport
+	{
+	  std::unique_ptr<asvJSONValue> root = asvJSONValue::makeArray();
+	  auto raw = mkRaw(); auto set = mkSet();
+	  const asvJSONValue* rawSrc = raw.get(); const asvJSONValue* setSrc = set.get();
+	  root->arr->emplace_back(std::move(raw)); root->arr->emplace_back(std::move(set));
+	  std::string text; root->serialize(text, true);
+	  asvJSON p; ASSERT(p.parse(std::string_view(text)));
+	  ASSERT(p.getRoot()->get(size_t(0))->raw_number);
+	  ASSERT(p.getRoot()->get(size_t(1))->yaml_set);
+	  (void)rawSrc; (void)setSrc;
+	}
+}
+
 TEST(testOperatorEqualMatrix) {
 	// asvJSONValue::operator== (core.hpp) is the identity backbone of diff() and
 	// the public value-equality relation, DISTINCT from the free valuesEqual().
@@ -50799,6 +50859,7 @@ int main() {
 	RUN(testFormatDoubleDotZero);
 	RUN(testDoubleFormatterDifferential);
 	RUN(testSerializeRoundTripMatrix);
+	RUN(testSerializeNestedTransport);
 	RUN(testOperatorEqualMatrix);
 	RUN(testCloneValueFieldMatrix);
 	RUN(testPointerTransportMatrix);
