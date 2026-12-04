@@ -29831,6 +29831,126 @@ TEST(testCsvTypeDetectModel) {
   }
 }
 
+TEST(testDotenvKeyQuotingModel) {
+  // The dotenv key-predicate + value-quoting model (formats/dotenv.hpp):
+  // dotenvKeyCharOk rejects the whole C0 range + space + DEL plus = # " ' (a key is
+  // written verbatim, so every byte must be safe to emit raw); dotenvFormatVal's
+  // emitText path quotes a plain STRING when it is empty or holds a control byte,
+  // DEL, space, tab, #, =, ", ', backslash, CR or LF, or when the bare form would
+  // not decode back to a plain (non-raw_number) STRING -- otherwise it writes the
+  // text bare. The model is pinned over every byte + a hostile table + random, and
+  // the end-to-end invariant is that a valid-UTF-8 value survives
+  // toDotenv()->fromDotenv() with its text preserved (the documented exception,
+  // dotenv.hpp:14-19, is a full-ISO offset date-time, which toDotenv writes bare
+  // and the parser re-types as DATETIME with identical text), and a key survives
+  // iff every byte is encodable (otherwise toDotenv throws).
+  auto mKeyCharOk = [](char c) {
+    unsigned char uc = (unsigned char)c;
+    if (uc <= 0x20 || uc == 0x7F) return false;
+    return c != '=' && c != '#' && c != '"' && c != '\'';
+  };
+  auto mEmitText = [&](std::string_view text) {
+    bool needQuote = text.empty();
+    for (char c : text) {
+      if ((unsigned char)c < 0x20 || c == 0x7f || c == ' ' || c == '\t' || c == '#' || c == '=' ||
+          c == '"' || c == '\'' || c == '\\' || c == '\n' || c == '\r') { needQuote = true; break; }
+    }
+    if (!needQuote) {
+      auto bare = asvJSONInternal::dotenvParseVal(std::string(text), false);
+      if (!bare || bare->type != asvJSONValue::STRING || bare->raw_number) needQuote = true;
+    }
+    if (needQuote) return "\"" + asvJSONInternal::dotenvEscape(text) + "\"";
+    return std::string(text);
+  };
+  auto jsonEsc = [](std::string_view s) {
+    std::string o;
+    for (unsigned char c : s) {
+      if (c=='"'||c=='\\'){o+='\\';o+=(char)c;}
+      else if(c=='\n')o+="\\n"; else if(c=='\t')o+="\\t"; else if(c=='\r')o+="\\r";
+      else if(c=='\b')o+="\\b"; else if(c=='\f')o+="\\f";
+      else if(c<0x20){char b[8];snprintf(b,sizeof b,"\\u%04x",c);o+=b;}
+      else o+=(char)c;
+    }
+    return o;
+  };
+  auto valRT = [&](std::string_view sv) {
+    if (!isValidUTF8(reinterpret_cast<const uint8_t*>(sv.data()), sv.size())) return true;
+    std::string s(sv);
+    asvJSON src; if (!src.parse("{\"k\":\"" + jsonEsc(s) + "\"}")) return false;
+    std::string t; try { t = src.toDotenv(); } catch (...) { return false; }
+    asvJSON back; if (!back.fromDotenv(t)) return false;
+    asvJSONValue* m = back.get("k");
+    if (!m) return false;
+    if (m->type == asvJSONValue::STRING) return m->getStringView() == s;
+    if (m->type == asvJSONValue::DATETIME) { // documented offset-datetime re-type, text preserved
+      std::string r; fmtDateTimeVal(m->timestamp, m->datetime_ms, r, m->tz_offset_min);
+      return r == s;
+    }
+    return false;
+  };
+  auto keyEncodable = [](std::string_view k) {
+    if (k.empty()) return false;
+    if (!asvJSONValue::checkStringLen(k.size())) return false;
+    for (char c : k) if (!asvJSONInternal::dotenvKeyCharOk(c)) return false;
+    return true;
+  };
+  auto keyRT = [&](std::string_view kv) {
+    std::string k(kv);
+    asvJSON src; if (!src.parse("{\"" + jsonEsc(k) + "\":1}")) return false;
+    bool encodable = keyEncodable(k);
+    std::string t; bool threw = false;
+    try { t = src.toDotenv(); } catch (...) { threw = true; }
+    if (encodable) {
+      if (threw) return false;
+      asvJSON back; if (!back.fromDotenv(t)) return false;
+      asvJSONValue* m = back.get(k);
+      return m && m->type == asvJSONValue::INT;
+    }
+    return threw; // non-encodable key must throw
+  };
+  auto check = [&](std::string_view s) {
+    asvJSON j; j.putString("k", std::string(s));
+    asvJSONValue* v = j.get("k");
+    std::string out; asvJSONInternal::dotenvFormatVal(v, out);
+    ASSERT_EQ(out, mEmitText(s));
+    if (isValidUTF8(reinterpret_cast<const uint8_t*>(s.data()), s.size())) {
+      ASSERT(valRT(s));
+      if (s.size() <= asvJSONValue::MAX_STRING_LEN) ASSERT(keyRT(s));
+    }
+  };
+  for (int i = 0; i < 256; i++) { char c = (char)i; ASSERT(asvJSONInternal::dotenvKeyCharOk(c) == mKeyCharOk(c)); }
+  for (int i = 0; i < 256; i++) { char c = (char)i; check(std::string_view(&c, 1)); }
+  const char* fixed[] = {
+    "", "a", "abc", "KEY", "key_name", "key-name", "key.name", "a.b.c",
+    "hello world", " leading", "trailing ", "a\tb", "a\nb", "a\rb", "a\x01" "b", "a\x7f" "b",
+    "a=b", "a#b", "a\"b", "a'b", "a\\b", "a;b", "a:b", "a,b", "a$b", "a!b",
+    "123", "true", "false", "null", "NULL", "_", "1.5", "0x10", "007", "+5", ".5",
+    "2020-09-13T07:32:00Z", "1979-05-27T07:32:00Z", "nan", "inf", "-inf",
+    "ключ", "ключ поле", "aé", "9223372036854775808", "0.428571428571428554",
+    "  ", "\t", "#c", "=v", "'q", "\"d", "a  b", "x\ty",
+  };
+  for (auto s : fixed) check(std::string_view(s));
+  { const char n1[] = {'a', 0, 'b'}; check(std::string_view(n1, 3)); }
+  { const char n2[] = {0}; check(std::string_view(n2, 1)); }
+  std::mt19937_64 rng(215);
+  const unsigned char vocab[] = {
+    'a','b','_','-','.','0','1','9',' ','=','#','"','\'','\\','\t','\n',';',':',0x01,0x7F,0x80,0xC3,0xA9,0x00
+  };
+  const int VN = (int)sizeof(vocab);
+  for (int it = 0; it < 30000; it++) {
+    int len = (int)(rng() % 10);
+    std::string s;
+    for (int j = 0; j < len; j++) s += (char)vocab[rng() % VN];
+    check(std::string_view(s));
+  }
+  for (int it = 0; it < 20000; it++) {
+    int len = (int)(rng() % 8);
+    std::string s;
+    for (int j = 0; j < len; j++) s += (char)(rng() & 0xFF);
+    check(std::string_view(s));
+  }
+}
+
 TEST(testDateTimeSentinelGuard) {
   // Wave 76: timegm's (time_t)-1 FAILURE SENTINEL. tryParseDateTime used to
   // accept every grammatically valid ISO string and store whatever timegm
@@ -53661,6 +53781,7 @@ RUN(testYamlScalarQuotingModel);
 RUN(testTomlEscapeKeyModel);
 RUN(testCsvEscapeInjectionModel);
 RUN(testCsvTypeDetectModel);
+RUN(testDotenvKeyQuotingModel);
 RUN(testDateTimeSentinelGuard);
 RUN(testCppReaderEscapeSelfConsistency);
 RUN(testYamlDotFormFloats);
