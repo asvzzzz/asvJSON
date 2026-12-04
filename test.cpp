@@ -3778,6 +3778,105 @@ TEST(testDateTimeTimestampTextTransport) {
 	}
 }
 
+TEST(testSpecialTypeTextTransportMatrix) {
+	// Axis 60: companion to axis 58 (binary formats) and axis 59 (DATETIME/TIMESTAMP
+	// text). Pins REGEX/OBJECTID/EXTENSION/BINARY identity through the TEXT formats.
+	// The 10 formats with an Extended-JSON envelope or native tag (json/json5/yaml/
+	// goon/toon/ron/ade/sexpr/xml/tron) carry the type losslessly; the flat formats
+	// degrade to text (the documented loss); plist folds OBJECTID/EXTENSION to BINARY.
+	using TV = asvJSONValue::Type;
+	struct F { const char* n; std::string(*e)(asvJSON&); bool(*d)(asvJSON&, const std::string&); };
+	F fmts[] = {
+	  { "json",     [](asvJSON& j)->std::string{return j.serialize();},     [](asvJSON& j,const std::string& s)->bool{return j.parse(s);} },
+	  { "json5",    [](asvJSON& j)->std::string{return j.toJSON5();},       [](asvJSON& j,const std::string& s)->bool{return j.fromJSON5(s);} },
+	  { "yaml",     [](asvJSON& j)->std::string{return j.toYAML();},        [](asvJSON& j,const std::string& s)->bool{return j.fromYAML(s);} },
+	  { "toml",     [](asvJSON& j)->std::string{return j.toTOML();},        [](asvJSON& j,const std::string& s)->bool{return j.fromTOML(s);} },
+	  { "ini",      [](asvJSON& j)->std::string{return j.toINI();},         [](asvJSON& j,const std::string& s)->bool{return j.fromINI(s);} },
+	  { "csv",      [](asvJSON& j)->std::string{return j.toCSV();},         [](asvJSON& j,const std::string& s)->bool{return j.fromCSV(s);} },
+	  { "dotenv",   [](asvJSON& j)->std::string{return j.toDotenv();},      [](asvJSON& j,const std::string& s)->bool{return j.fromDotenv(s);} },
+	  { "javaprop", [](asvJSON& j)->std::string{return j.toJavaProp();},    [](asvJSON& j,const std::string& s)->bool{return j.fromJavaProp(s);} },
+	  { "goon",     [](asvJSON& j)->std::string{return j.toGOON();},        [](asvJSON& j,const std::string& s)->bool{return j.fromGOON(s);} },
+	  { "toon",     [](asvJSON& j)->std::string{return j.toTOON();},        [](asvJSON& j,const std::string& s)->bool{return j.fromTOON(s);} },
+	  { "ron",      [](asvJSON& j)->std::string{return j.toRON();},         [](asvJSON& j,const std::string& s)->bool{return j.fromRON(s);} },
+	  { "ade",      [](asvJSON& j)->std::string{return j.toADE();},         [](asvJSON& j,const std::string& s)->bool{return j.fromADE(s);} },
+	  { "sexpr",    [](asvJSON& j)->std::string{return j.toSexpr();},       [](asvJSON& j,const std::string& s)->bool{return j.fromSexpr(s);} },
+	  { "plist",    [](asvJSON& j)->std::string{return j.toPlist();},       [](asvJSON& j,const std::string& s)->bool{return j.fromPlist(s);} },
+	  { "xml",      [](asvJSON& j)->std::string{return j.toXML();},         [](asvJSON& j,const std::string& s)->bool{return j.fromXML(s);} },
+	  { "tron",     [](asvJSON& j)->std::string{return j.toTRON();},        [](asvJSON& j,const std::string& s)->bool{return j.fromTRON(s);} },
+	};
+	auto roundTrip = [](const char* key, std::unique_ptr<asvJSONValue> v, F& f) -> asvJSON {
+	  asvJSON src; src.setRoot(asvJSONValue::makeObject());
+	  src.getRoot()->obj->emplace(std::string(key), std::move(v));
+	  std::string text; try { text = f.e(src); } catch (...) { return asvJSON{}; }
+	  asvJSON out; f.d(out, text); return out;
+	};
+	auto getVal = [](asvJSON& o, const char* fmt, const char* key) -> asvJSONValue* {
+	  if (!o.getRoot()) return nullptr;
+	  if (std::string(fmt) == "csv") { auto* row = o.getRoot()->get((size_t)0); return row ? row->get(key) : nullptr; }
+	  return o.getRoot()->get(key);
+	};
+	auto isLossless = [](const char* n){
+	  for (const char* x : {"json","json5","yaml","goon","toon","ron","ade","sexpr","xml","tron"})
+	    if (std::string(n) == x) return true; return false; };
+	auto in = [](const char* n, std::initializer_list<const char*> xs){
+	  for (auto* x : xs) if (std::string(n) == x) return true; return false; };
+	// REGEX pattern "a|b" options "i": lossless (str_data "a|b\0i") in the 10; STRING
+	// pattern-only "a|b" in toml/ini/csv/plist; STRING envelope in dotenv/javaprop.
+	for (auto& f : fmts) {
+	  asvJSON o = roundTrip("r", asvJSONValue::makeRegex("a|b", "i"), f);
+	  auto* n = getVal(o, f.n, "r");
+	  if (isLossless(f.n))
+	    ASSERT(n && n->type == TV::REGEX && n->str_data == std::string("a|b\0i", 5));
+	  else if (in(f.n, {"toml","ini","csv","plist"}))
+	    ASSERT(n && n->type == TV::STRING && n->str_data == "a|b");
+	  else
+	    ASSERT(n && n->type == TV::STRING &&
+	           n->str_data == "{\"$regex\":\"a|b\",\"$options\":\"i\"}");
+	}
+	// OBJECTID 12 raw bytes: lossless in the 10; STRING 24-hex in toml/ini/csv;
+	// STRING envelope in dotenv/javaprop; BINARY (12 bytes) in plist.
+	const std::string oid12 = std::string("\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b", 12);
+	for (auto& f : fmts) {
+	  asvJSON o = roundTrip("o", asvJSONValue::makeObjectId(oid12), f);
+	  auto* n = getVal(o, f.n, "o");
+	  if (isLossless(f.n))
+	    ASSERT(n && n->type == TV::OBJECTID && n->str_data == oid12);
+	  else if (in(f.n, {"toml","ini","csv"}))
+	    ASSERT(n && n->type == TV::STRING && n->str_data == "000102030405060708090a0b");
+	  else if (in(f.n, {"dotenv","javaprop"}))
+	    ASSERT(n && n->type == TV::STRING &&
+	           n->str_data == "{\"$oid\":\"000102030405060708090a0b\"}");
+	  else // plist
+	    ASSERT(n && n->type == TV::BINARY && n->bin_data.size() == 12);
+	}
+	// EXTENSION type=7 payload "ABCD": lossless in the 10; STRING base64 "QUJDRA=="
+	// (ext_type lost) in toml/ini/csv/dotenv/javaprop; BINARY (4 bytes) in plist.
+	std::vector<uint8_t> epl = {'A','B','C','D'};
+	for (auto& f : fmts) {
+	  auto v = asvJSONValue::makeBinary(epl.data(), epl.size());
+	  if (v) { v->type = TV::EXTENSION; v->ext_type = 7; }
+	  asvJSON o = roundTrip("e", std::move(v), f);
+	  auto* n = getVal(o, f.n, "e");
+	  if (isLossless(f.n))
+	    ASSERT(n && n->type == TV::EXTENSION && n->ext_type == 7 && n->bin_data == epl);
+	  else if (in(f.n, {"plist"}))
+	    ASSERT(n && n->type == TV::BINARY && n->bin_data == epl);
+	  else
+	    ASSERT(n && n->type == TV::STRING && n->str_data == "QUJDRA==");
+	}
+	// BINARY payload "a\0b": lossless in the 10 + plist; STRING base64 "YQBi" in
+	// toml/ini/csv/dotenv/javaprop.
+	std::vector<uint8_t> bpl = {'a', 0, 'b'};
+	for (auto& f : fmts) {
+	  asvJSON o = roundTrip("b", asvJSONValue::makeBinary(bpl.data(), bpl.size()), f);
+	  auto* n = getVal(o, f.n, "b");
+	  if (isLossless(f.n) || std::string(f.n) == "plist")
+	    ASSERT(n && n->type == TV::BINARY && n->bin_data == bpl);
+	  else
+	    ASSERT(n && n->type == TV::STRING && n->str_data == "YQBi");
+	}
+}
+
 TEST(testValuesEqualAgreesWithOperatorEqual) {
 	// Two independent equality implementations: operator== (used by diff) and the free
 	// valuesEqual (used by applyPatch "test"). They must AGREE on every parser-
@@ -50173,6 +50272,7 @@ int main() {
 	RUN(testMergePatchProperties);
 	RUN(testBinarySpecialTypeIdentity);
 	RUN(testDateTimeTimestampTextTransport);
+	RUN(testSpecialTypeTextTransportMatrix);
 	RUN(testValuesEqualAgreesWithOperatorEqual);
 	RUN(testSaxStreamChunkBoundaryDeterminism);
 	
