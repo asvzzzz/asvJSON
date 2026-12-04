@@ -28052,6 +28052,109 @@ TEST(testYamlIndentWidthOne) {
   }
 }
 
+TEST(testYamlWriteOptionsMatrix) {
+  // Axis 66: the full YamlWriteOptions knob matrix. Wave 80 pinned only
+  // indentWidth self-consistency; this walks every knob (style Block/Auto/Flow,
+  // indentWidth, flowMaxLen, alwaysQuoteStrings, alwaysQuoteKeys, doubleQuotes)
+  // for two invariants - the decoded tree equals the source (operator==,
+  // comments are metadata and ignored) and the byte fixed point
+  // enc(dec(enc(t))) == enc(t) for the SAME options - plus each knob's EFFECT.
+  const char* FIX =
+    R"({"s":"hello","num":42,"dbl":3.5,"b":true,"nul":null,)"
+    R"("numish":"5","date":"2024-01-01T00:00:00Z","multi":"line1\nline2",)"
+    R"("special":"a,b: c#d","empty":{},"earr":[],"arr":[1,"two",{"k":"v"},[3,4]],)"
+    R"("nest":{"deep":{"x":[1,2,3]}}})";
+  using Style = YamlWriteOptions::Style;
+  const Style styles[] = { Style::Block, Style::Auto, Style::Flow };
+  for (Style st : styles)
+    for (int iw : { 1, 2, 4 })
+      for (int aqs = 0; aqs <= 1; aqs++)
+        for (int aqk = 0; aqk <= 1; aqk++)
+          for (int dq = 0; dq <= 1; dq++) {
+            asvJSON j; ASSERT(j.parse(std::string_view(FIX)));
+            YamlWriteOptions o;
+            o.style = st; o.indentWidth = iw;
+            o.alwaysQuoteStrings = aqs; o.alwaysQuoteKeys = aqk; o.doubleQuotes = dq;
+            std::string e1 = j.toYAML(o);
+            asvJSON d;
+            ASSERT_MSG(d.fromYAML(std::string_view(e1)), e1.c_str());
+            ASSERT(*j.getRoot() == *d.getRoot());
+            std::string e2 = d.toYAML(o);
+            ASSERT_EQ(e1, e2);
+          }
+  // flowMaxLen sweep for Auto (threshold drives block-vs-flow, never the tree).
+  for (int f : { 0, 1, 10, 40, 80, 100000 }) {
+    asvJSON j; ASSERT(j.parse(std::string_view(FIX)));
+    YamlWriteOptions o; o.style = Style::Auto; o.flowMaxLen = f;
+    std::string e1 = j.toYAML(o);
+    asvJSON d;
+    ASSERT_MSG(d.fromYAML(std::string_view(e1)), e1.c_str());
+    ASSERT(*j.getRoot() == *d.getRoot());
+    ASSERT_EQ(e1, d.toYAML(o));
+  }
+  // EFFECT: alwaysQuoteStrings quotes a plain string (never bare).
+  {
+    asvJSON j; ASSERT(j.parse(std::string_view(R"({"k":"plain"})")));
+    YamlWriteOptions off; off.style = Style::Block;
+    std::string eOff = j.toYAML(off);
+    ASSERT(eOff.find("plain") != std::string::npos);
+    ASSERT(eOff.find("\"plain\"") == std::string::npos && eOff.find("'plain'") == std::string::npos);
+    YamlWriteOptions on; on.style = Style::Block; on.alwaysQuoteStrings = true;
+    std::string eOn = j.toYAML(on);
+    ASSERT(eOn.find("\"plain\"") != std::string::npos || eOn.find("'plain'") != std::string::npos);
+  }
+  // EFFECT: alwaysQuoteKeys quotes a bare-safe key.
+  {
+    asvJSON j; ASSERT(j.parse(std::string_view(R"({"abc":1})")));
+    YamlWriteOptions off; off.style = Style::Block;
+    ASSERT(off.style == Style::Block);
+    ASSERT(j.toYAML(off).find("abc:") != std::string::npos);
+    YamlWriteOptions on; on.style = Style::Block; on.alwaysQuoteKeys = true;
+    std::string eOn = j.toYAML(on);
+    ASSERT(eOn.find("\"abc\"") != std::string::npos || eOn.find("'abc'") != std::string::npos);
+  }
+  // EFFECT: doubleQuotes picks "..." over '...' when quoting is forced.
+  {
+    asvJSON j; ASSERT(j.parse(std::string_view(R"({"k":"plain"})")));
+    YamlWriteOptions sq; sq.style = Style::Block; sq.alwaysQuoteStrings = true;
+    ASSERT(j.toYAML(sq).find("'plain'") != std::string::npos);
+    YamlWriteOptions dq; dq.style = Style::Block; dq.alwaysQuoteStrings = true; dq.doubleQuotes = true;
+    ASSERT(j.toYAML(dq).find("\"plain\"") != std::string::npos);
+  }
+  // EFFECT: Flow uses braces for a nested object, Block does not.
+  {
+    asvJSON j; ASSERT(j.parse(std::string_view(R"({"a":{"b":1}})")));
+    YamlWriteOptions fl; fl.style = Style::Flow;
+    std::string e = j.toYAML(fl);
+    ASSERT(e.find('{') != std::string::npos && e.find('}') != std::string::npos);
+    YamlWriteOptions bl; bl.style = Style::Block;
+    ASSERT(j.toYAML(bl).find('{') == std::string::npos);
+  }
+  // EFFECT: Auto flowMaxLen=0 -> block fallback; huge -> flow.
+  {
+    asvJSON j; ASSERT(j.parse(std::string_view(
+      R"({"k":{"a":1,"b":2,"c":3,"d":4,"e":5,"f":6,"g":7,"h":8,"i":9,"j":10}})")));
+    YamlWriteOptions small; small.style = Style::Auto; small.flowMaxLen = 0;
+    ASSERT(j.toYAML(small).find('{') == std::string::npos);
+    YamlWriteOptions big; big.style = Style::Auto; big.flowMaxLen = 100000;
+    ASSERT(j.toYAML(big).find('{') != std::string::npos);
+  }
+  // EFFECT: Block emits a trailing comment, Auto/Flow do not.
+  {
+    asvJSON j; ASSERT(j.parse(std::string_view(R"({"k":1})")));
+    auto* node = j.getRoot()->get("k");
+    node->comments = std::make_unique<Comments>();
+    node->comments->trailing.push_back(Comment{});
+    node->comments->trailing.back().text = "note";
+    YamlWriteOptions bl; bl.style = Style::Block;
+    ASSERT(j.toYAML(bl).find("note") != std::string::npos);
+    YamlWriteOptions fl; fl.style = Style::Flow;
+    ASSERT(j.toYAML(fl).find("note") == std::string::npos);
+    YamlWriteOptions au; au.style = Style::Auto;
+    ASSERT(j.toYAML(au).find("note") == std::string::npos);
+  }
+}
+
 TEST(testSpecialTypeEnvelopeStrictness) {
   // Malformed special-type envelopes/markers must NEVER fabricate a typed
   // value that rewrites the data (the old core $oid site turned "NNNN..."
@@ -50996,6 +51099,7 @@ RUN(testDateTimeSentinelGuard);
 RUN(testCppReaderEscapeSelfConsistency);
 RUN(testYamlDotFormFloats);
 RUN(testYamlIndentWidthOne);
+RUN(testYamlWriteOptionsMatrix);
 RUN(testSpecialTypeEnvelopeStrictness);
 RUN(testRegexNulGuard);
 RUN(testRonCommentPathKeys);
