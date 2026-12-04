@@ -3946,6 +3946,90 @@ TEST(testCustomTagTextTransport) {
 	}
 }
 
+TEST(testSchemaSpecialTypeValidation) {
+	// Axis 63: special types through SchemaValidator. draft-07 knows 7 JSON types;
+	// asvJSON++ extends the value model with 7 extra types. checkSingleType
+	// (schema.hpp) maps each to a JSON analogue, and the string/number/object/array
+	// keyword FAMILIES gate on the EXACT node type, so a special node that the type
+	// keyword accepted passes those families vacuously. Pin the acceptance table,
+	// the vacuity, and the valuesEqual-driven const/enum/uniqueItems paths.
+	using TV = asvJSONValue::Type;
+	auto mkBin = [](const std::string& p) {
+	  return asvJSONValue::makeBinary(reinterpret_cast<const uint8_t*>(p.data()), p.size()); };
+	auto mkExt = [](int8_t t, const std::string& p) {
+	  auto v = asvJSONValue::makeBinary(reinterpret_cast<const uint8_t*>(p.data()), p.size());
+	  if (v) { v->type = TV::EXTENSION; v->ext_type = t; } return v; };
+	auto mkCustom = [](const std::string& n, std::unique_ptr<asvJSONValue> val) {
+	  auto v = std::make_unique<asvJSONValue>(); v->type = TV::CUSTOM_TAG;
+	  v->str_data = n; v->custom_value = std::move(val); return v; };
+	// validate a raw instance node against a schema parsed from text.
+	auto run = [](const asvJSONValue* inst, const char* schemaText, std::string& err) {
+	  asvJSON s; if (!s.parse(schemaText)) { err = "schema parse"; return false; }
+	  SchemaValidator v; return v.validate(inst, s.getRoot(), err); };
+
+	// 1) type acceptance table (the documented checkSingleType map).
+	struct Row { const char* name; std::unique_ptr<asvJSONValue> node; const char* accept; };
+	std::vector<Row> rows;
+	rows.push_back({"DATETIME",   asvJSONValue::makeDateTime(1700000000,123,300), "string"});
+	rows.push_back({"OBJECTID",   asvJSONValue::makeObjectId(std::string(12,'A')), "string object"});
+	rows.push_back({"REGEX",      asvJSONValue::makeRegex("a|b","i"), "string object"});
+	rows.push_back({"CUSTOM_TAG", mkCustom("mytag", asvJSONValue::makeInt(42)), "string object"});
+	rows.push_back({"TIMESTAMP",  asvJSONValue::makeTimestamp(1234567890), "integer number object"});
+	rows.push_back({"BINARY",     mkBin("ABCD"), "string object"});
+	rows.push_back({"EXTENSION",  mkExt(7, "ABCD"), "object"});
+	static const char* TYPES[] = {"null","boolean","object","array","number","string","integer"};
+	for (auto& r : rows) {
+	  ASSERT(r.node != nullptr);
+	  for (const char* tn : TYPES) {
+	    std::string sch = std::string("{\"type\":\"") + tn + "\"}";
+	    std::string err; bool ok = run(r.node.get(), sch.c_str(), err);
+	    bool want = std::string(r.accept).find(tn) != std::string::npos;
+	    ASSERT(ok == want);
+	  }
+	}
+
+	// 2) keyword families are vacuous for special nodes (gated on the exact type).
+	{ auto dt = asvJSONValue::makeDateTime(1700000000,0,0); std::string err;
+	  ASSERT(run(dt.get(), "{\"type\":\"string\",\"minLength\":999999,\"maxLength\":0,\"pattern\":\"^zzz$\"}", err)); }
+	{ auto oid = asvJSONValue::makeObjectId(std::string(12,'A')); std::string err;
+	  ASSERT(run(oid.get(), "{\"type\":\"object\",\"required\":[\"zzz\"],\"minProperties\":5,\"additionalProperties\":false}", err)); }
+	{ auto ts = asvJSONValue::makeTimestamp(5); std::string err;
+	  ASSERT(run(ts.get(), "{\"type\":\"integer\",\"minimum\":100,\"maximum\":0,\"multipleOf\":7}", err)); }
+	{ auto bin = mkBin("ABCD"); std::string err;
+	  ASSERT(run(bin.get(), "{\"type\":\"object\",\"required\":[\"x\"],\"propertyNames\":{\"type\":\"integer\"}}", err)); }
+
+	// 3) const / enum match a special node via valuesEqual.
+	{ auto bin = mkBin("ABCD"); std::string err;
+	  ASSERT(run(bin.get(), "{\"const\":{\"$binary\":{\"base64\":\"QUJDRA==\",\"subType\":\"00\"}}}", err));
+	  ASSERT(!run(bin.get(), "{\"const\":{\"$binary\":{\"base64\":\"RUZHSA==\",\"subType\":\"00\"}}}", err));
+	  ASSERT(run(bin.get(), "{\"enum\":[{\"$binary\":{\"base64\":\"QUJDRA==\",\"subType\":\"00\"}}]}", err)); }
+	{ auto ts = asvJSONValue::makeTimestamp(1234567890); std::string err;
+	  ASSERT(run(ts.get(), "{\"const\":{\"$timestamp\":{\"t\":1234567890}}}", err));
+	  ASSERT(!run(ts.get(), "{\"const\":{\"$timestamp\":{\"t\":42}}}", err)); }
+
+	// 4) uniqueItems over special nodes.
+	{ asvJSON inst; auto arr = asvJSONValue::makeArray();
+	  arr->arr->push_back(mkBin("ABCD")); arr->arr->push_back(mkBin("ABCD"));
+	  inst.setRoot(std::move(arr));
+	  SchemaValidator v; asvJSON s; s.parse("{\"uniqueItems\":true}");
+	  ASSERT(!v.validate(inst.getRoot(), s.getRoot())); }
+	{ asvJSON inst; auto arr = asvJSONValue::makeArray();
+	  arr->arr->push_back(mkBin("ABCD")); arr->arr->push_back(mkBin("EFGH"));
+	  inst.setRoot(std::move(arr));
+	  SchemaValidator v; asvJSON s; s.parse("{\"uniqueItems\":true}");
+	  ASSERT(v.validate(inst.getRoot(), s.getRoot())); }
+
+	// 5) special node inside an array validated by items.
+	{ asvJSON inst; auto arr = asvJSONValue::makeArray();
+	  arr->arr->push_back(asvJSONValue::makeObjectId(std::string(12,'A')));
+	  inst.setRoot(std::move(arr));
+	  SchemaValidator v; std::string err;
+	  asvJSON s; s.parse("{\"items\":{\"type\":\"object\"}}");
+	  ASSERT(v.validate(inst.getRoot(), s.getRoot(), err));
+	  asvJSON s2; s2.parse("{\"items\":{\"type\":\"integer\"}}");
+	  ASSERT(!v.validate(inst.getRoot(), s2.getRoot())); }
+}
+
 TEST(testProtobufJsonLinesSpecialTypes) {
 	// Axis 62: the three formats the binary/text special-type matrices skipped
 	// (the binary matrix used msgpack/cbor/ubjson/bson/bencode; the text matrices
@@ -50429,6 +50513,7 @@ int main() {
 	RUN(testDateTimeTimestampTextTransport);
 	RUN(testSpecialTypeTextTransportMatrix);
 	RUN(testCustomTagTextTransport);
+	RUN(testSchemaSpecialTypeValidation);
 	RUN(testProtobufJsonLinesSpecialTypes);
 	RUN(testValuesEqualAgreesWithOperatorEqual);
 	RUN(testSaxStreamChunkBoundaryDeterminism);
