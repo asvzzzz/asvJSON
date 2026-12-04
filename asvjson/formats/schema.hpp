@@ -1464,6 +1464,18 @@ private:
           // Exact integer arithmetic: no double conversion, so values at the
           // full int64 range are checked precisely.
           isMultiple = (value->num % node->num == 0);
+        } else if (value->type == asvJSONValue::INT &&
+                   getNumberValue(node) == std::floor(getNumberValue(node)) &&
+                   getNumberValue(node) >= 1.0 &&
+                   getNumberValue(node) < 9223372036854775808.0) {
+          // An INT instance with an integral DOUBLE divisor is the SAME exact
+          // integer question as the INT/INT branch above, so route it through
+          // the same modulo. Without this, {"multipleOf":2.0} over INT64_MAX
+          // (odd) reported a multiple: the double branch casts the int64 to
+          // double, and past 2^53 the cast rounds to an even value, silently
+          // losing parity. The divisor bound keeps the int64 cast well-defined
+          // (the largest integral double below 2^63 is 2^63-1024).
+          isMultiple = (value->num % static_cast<int64_t>(getNumberValue(node)) == 0);
         } else {
           double val = getNumberValue(value);
           double mof = getNumberValue(node);

@@ -28765,6 +28765,47 @@ TEST(testCompareIntDoubleExact) {
   }
 }
 
+TEST(testMultipleOfExactIntDivisor) {
+  // multipleOf (schema.hpp validateNumber): an INT instance with an integral
+  // DOUBLE divisor is the SAME exact integer question as the INT/INT branch,
+  // so it must use exact modulo, not the tolerant double ratio. Before the fix
+  // {"multipleOf":2.0} over INT64_MAX (odd) reported a multiple: the double
+  // branch cast the int64 to double, and past 2^53 the cast rounds to an even
+  // value, silently losing parity. The two spellings of one integer divisor
+  // (2 and 2.0) must now agree.
+  auto mulOk = [](const char* instJson, const char* divJson) -> bool {
+    asvJSON s, d; std::string err;
+    if (!s.parse(std::string("{\"multipleOf\":") + divJson + "}")) return false;
+    if (!d.parse(std::string_view(instJson))) return false;
+    return d.validate(s, err);
+  };
+  // INT instance + integral DOUBLE divisor: exact parity, not the rounded cast.
+  ASSERT(!mulOk("9223372036854775807", "2.0"));   // INT64_MAX is odd
+  ASSERT( mulOk("9223372036854775806", "2.0"));   // INT64_MAX-1 is even
+  ASSERT(!mulOk("9007199254740993", "2.0"));      // 2^53+1 is odd
+  ASSERT( mulOk("9007199254740992", "2.0"));      // 2^53 is even
+  ASSERT( mulOk("-9223372036854775808", "2.0"));  // INT64_MIN is even
+  ASSERT( mulOk("9223372036854775807", "1.0"));   // every int is a multiple of 1
+  ASSERT(!mulOk("9223372036854775807", "3.0"));   // INT64_MAX % 3 == 1
+  ASSERT( mulOk("10000000000000000", "10.0"));    // exact
+  ASSERT(!mulOk("10000000000000001", "10.0"));    // not a multiple
+  // The two spellings of one integer divisor agree on the same instance.
+  for (const char* v : {"9223372036854775807", "9007199254740993",
+                        "9223372036854775806", "10", "9", "100"}) {
+    ASSERT_EQ(mulOk(v, "2"), mulOk(v, "2.0"));
+    ASSERT_EQ(mulOk(v, "3"), mulOk(v, "3.0"));
+  }
+  // INT/INT exact branch unchanged.
+  ASSERT(!mulOk("9223372036854775807", "2"));
+  ASSERT( mulOk("9223372036854775806", "2"));
+  // A non-integral DOUBLE divisor keeps the tolerant ratio (documented).
+  ASSERT( mulOk("0.3", "0.1"));
+  ASSERT(!mulOk("0.35", "0.1"));
+  // A DOUBLE instance keeps the double branch (not the int modulo).
+  ASSERT(!mulOk("3.14", "2.0"));
+  ASSERT( mulOk("10.0", "2.0"));
+}
+
 TEST(testDateTimeSentinelGuard) {
   // Wave 76: timegm's (time_t)-1 FAILURE SENTINEL. tryParseDateTime used to
   // accept every grammatically valid ISO string and store whatever timegm
@@ -52584,6 +52625,7 @@ RUN(testJsonPointerEscapeInverse);
 RUN(testXmlPinPredicateMirror);
 RUN(testObjectIdHexInverse);
 RUN(testCompareIntDoubleExact);
+RUN(testMultipleOfExactIntDivisor);
 RUN(testDateTimeSentinelGuard);
 RUN(testCppReaderEscapeSelfConsistency);
 RUN(testYamlDotFormFloats);
