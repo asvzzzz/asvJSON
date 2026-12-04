@@ -3558,6 +3558,75 @@ TEST(testValuesEqualAgreesWithOperatorEqual) {
 	  ASSERT(!asvJSONInternal::valuesEqual(x.get(), y.get())); }  // documented depth cap
 }
 
+TEST(testSaxStreamChunkBoundaryDeterminism) {
+	// The stream parser is fed arbitrary chunk splits. Several documented rules
+	// ("never consume a byte that could be the start of a token spanning the next
+	// feed": a trailing '*' of a block comment, a pending delimiter, a split BOM,
+	// a split multi-byte UTF-8 char, a split number/NaN/Infinity literal) were
+	// never checked by a FULL enumeration of split points. Invariant: for one
+	// document the accept/reject verdict and the resulting DOM (serialized) MUST
+	// be identical across every chunking - one chunk, byte-by-byte, every 2-way
+	// split - and match the one-shot JsonSaxParser reference. Error TEXT is not
+	// compared (the two parsers word some diagnostics differently).
+	auto refDom = [](const std::string& doc, bool allowNaN, bool allowComments) {
+	  asvJSONInternal::JsonSaxToDom dom;
+	  asvJSONInternal::JsonSaxParser p;
+	  p.allowNaNInfinity = allowNaN; p.allowComments = allowComments;
+	  if (!p.parse(doc, dom)) return std::string("<REJECT>");
+	  auto r = dom.getResult(); if (!r) return std::string("<NO_RESULT>");
+	  std::string out; r->serialize(out, true); return out;
+	};
+	auto streamDom = [](const std::string& doc, const std::vector<size_t>& cuts,
+	                    bool allowNaN, bool allowComments, bool validateUTF8) {
+	  asvJSONInternal::JsonSaxToDom dom;
+	  asvJSONInternal::JsonStreamParser sp(dom);
+	  sp.allowNaNInfinity = allowNaN; sp.allowComments = allowComments; sp.validateUTF8 = validateUTF8;
+	  size_t prev = 0;
+	  for (size_t c : cuts) {
+	    if (c > doc.size()) c = doc.size(); if (c < prev) c = prev;
+	    if (!sp.feed(std::string_view(doc).substr(prev, c - prev))) return std::string("<REJECT>");
+	    prev = c;
+	  }
+	  if (!sp.feed(std::string_view(doc).substr(prev))) return std::string("<REJECT>");
+	  if (!sp.finish()) return std::string("<REJECT>");
+	  auto r = dom.getResult(); if (!r) return std::string("<NO_RESULT>");
+	  std::string out; r->serialize(out, true); return out;
+	};
+	std::vector<std::string> docs = {
+	  R"({"a":1,"b":[1,2,3],"c":{"d":null}})",
+	  R"("escape \n \t \" \\ \u0041 end")",
+	  R"("\uD83D\uDE00 emoji")",
+	  R"({"k":1.5e+10,"m":-0.0,"n":1e-999})",
+	  R"([NaN,Infinity,-Infinity])",
+	  "{ /* block */ \"a\": /* mid */ 1 /* end */ }",
+	  "[1,2,3]/*tail*/",
+	  "{\"ключ\":\"значение\"}",
+	  "  {  \"deep\" : { \"deeper\" : [ [ 1 , 2 ] , { } ] } }  ",
+	  "[[[[[1]]]]]",
+	};
+	docs.push_back(std::string("\xEF\xBB\xBF") + "{\"bom\":1}");
+	for (const auto& doc : docs) {
+	  std::string ref = refDom(doc, true, true);
+	  ASSERT(streamDom(doc, {}, true, true, false) == ref);  // one chunk
+	  std::vector<size_t> byByte; for (size_t i = 1; i < doc.size(); ++i) byByte.push_back(i);
+	  ASSERT(streamDom(doc, byByte, true, true, false) == ref);  // byte-by-byte
+	  for (size_t i = 0; i <= doc.size(); ++i)  // every 2-way split
+	    ASSERT(streamDom(doc, {i}, true, true, false) == ref);
+	}
+	// validateUTF8 path: a valid multi-byte doc agrees across chunkings.
+	{ std::string doc = "{\"k\":\"ключ\"}"; std::string ref = refDom(doc, false, true);
+	  ASSERT(ref != "<REJECT>");
+	  std::vector<size_t> byByte; for (size_t i = 1; i < doc.size(); ++i) byByte.push_back(i);
+	  ASSERT(streamDom(doc, byByte, false, true, true) == ref);
+	  for (size_t i = 0; i <= doc.size(); ++i) ASSERT(streamDom(doc, {i}, false, true, true) == ref); }
+	// allowComments=false: a comment doc is REJECTED identically across chunkings.
+	{ std::string doc = "{\"a\":1 /* c */}"; std::string ref = refDom(doc, false, false);
+	  ASSERT(ref == "<REJECT>");
+	  std::vector<size_t> byByte; for (size_t i = 1; i < doc.size(); ++i) byByte.push_back(i);
+	  ASSERT(streamDom(doc, byByte, false, false, false) == ref);
+	  for (size_t i = 0; i <= doc.size(); ++i) ASSERT(streamDom(doc, {i}, false, false, false) == ref); }
+}
+
 TEST(testGetConstOverloads) {
 	asvJSON json;
 	json.parse(std::string("{\"x\": \"hello\"}"));
@@ -49803,6 +49872,7 @@ int main() {
 	RUN(testOperatorEqualEquivalence);
 	RUN(testDiffOrderInsensitiveConsistency);
 	RUN(testValuesEqualAgreesWithOperatorEqual);
+	RUN(testSaxStreamChunkBoundaryDeterminism);
 	
 	std::cout << "\n--- GetConst Overloads ---\n";
 	RUN(testGetConstOverloads);
