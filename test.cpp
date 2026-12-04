@@ -28880,6 +28880,110 @@ TEST(testUtf8LengthModel) {
   ASSERT(lenOk("", "maxLength", 0));
 }
 
+TEST(testRegexSplitModel) {
+  // The REGEX node stores str_data as the canonical "pattern\0options". Every
+  // reader splits at the LAST NUL (rfind): the five document accessors
+  // (getRegexPattern/getRegexOptions/getRegex pair/getRegex bool/getNestedRegex),
+  // the serialize $regex/$options envelope, and fmtRegexVal. makeRegex uses the
+  // strlen API so it can never store a NUL inside pattern/options - the split is
+  // an exact inverse. A raw-API node may carry 0 or 2+ NULs (the wave-78 clone
+  // shape); the split still takes the LAST one.
+  auto docWith = [](const char* key, std::unique_ptr<asvJSONValue> node) {
+    asvJSON j;
+    j.setRoot(asvJSONValue::makeObject());
+    j.getRoot()->obj->emplace(std::string(key), std::move(node));
+    return j;
+  };
+  // 1) makeRegex <-> accessors exact inverse (fixed table)
+  struct Row { const char* p; const char* o; };
+  const Row rows[] = {
+    {"a","i"},{"a",""},{"a",nullptr},{"^.*$","im"},{"a|b","i"},{"x","gimsux"},
+    {"\\d+","m"},{"pat with space","i"},{"0123456789","0"},{"a","b|c"},
+  };
+  for (auto& r : rows) {
+    auto node = asvJSONValue::makeRegex(r.p, r.o);
+    ASSERT(node != nullptr);
+    std::string want = std::string(r.p) + '\0';
+    if (r.o) want += r.o;
+    ASSERT(node->str_data == want); // canonical "p\0o"
+    std::string wantOpt = r.o ? std::string(r.o) : std::string();
+    asvJSON j = docWith("r", std::move(node));
+    auto pr = j.getRegex("r");
+    ASSERT(std::string(pr.first) == r.p);
+    ASSERT(std::string(pr.second) == wantOpt);
+    ASSERT(std::string(j.getRegexPattern("r")) == r.p);
+    ASSERT(std::string(j.getRegexOptions("r")) == wantOpt);
+    std::string pp, oo;
+    ASSERT(j.getRegex("r", pp, oo));
+    ASSERT(pp == r.p && oo == wantOpt);
+    auto nr = j.getNestedRegex("r");
+    ASSERT(std::string(nr.first) == r.p && std::string(nr.second) == wantOpt);
+    // serialize envelope: $options present iff options non-empty
+    std::string ser; j.getRoot()->serialize(ser, true, 0);
+    ASSERT(ser.find("\"$regex\"") != std::string::npos);
+    ASSERT((ser.find("\"$options\"") != std::string::npos) == !wantOpt.empty());
+  }
+  // empty pattern is refused by the factory (makeRegex contract)
+  ASSERT(asvJSONValue::makeRegex("", "i") == nullptr);
+  ASSERT(asvJSONValue::makeRegex(nullptr, "i") == nullptr);
+  // 2) fmtRegexVal spelling: "p" or "p|o"
+  {
+    std::string out; fmtRegexVal(std::string_view("abc\0i", 5), out);
+    ASSERT(out == "\"abc|i\"");
+    out.clear(); fmtRegexVal(std::string_view("abc\0", 4), out);
+    ASSERT(out == "\"abc\"");
+    out.clear(); fmtRegexVal(std::string_view("noNul", 5), out);
+    ASSERT(out == "\"noNul\"");
+  }
+  // 3) raw-API no-NUL node -> pattern = whole, options empty
+  {
+    auto node = asvJSONValue::makeRegex("x", "y");
+    node->str_data.assign("plainNoNul");
+    asvJSON j = docWith("r", std::move(node));
+    ASSERT(std::string(j.getRegexPattern("r")) == "plainNoNul");
+    ASSERT(std::string(j.getRegexOptions("r")).empty());
+  }
+  // 4) raw-API multi-NUL node -> split at the LAST NUL (wave-78 clone shape)
+  {
+    auto node = asvJSONValue::makeRegex("x", "y");
+    node->str_data.assign("a\0b\0c", 5);
+    asvJSON j = docWith("r", std::move(node));
+    ASSERT(std::string(j.getRegexPattern("r")) == std::string("a\0b", 3));
+    ASSERT(std::string(j.getRegexOptions("r")) == "c");
+    auto pr = j.getRegex("r");
+    ASSERT(std::string(pr.first) == std::string("a\0b", 3) && std::string(pr.second) == "c");
+  }
+  // 5) wrong type / missing key -> empty / false
+  {
+    asvJSON j; j.setRoot(asvJSONValue::makeObject());
+    j.getRoot()->obj->emplace(std::string("n"), asvJSONValue::makeInt(5));
+    ASSERT(j.getRegexPattern("n").empty());
+    std::string a, b;
+    ASSERT(!j.getRegex("n", a, b));
+    ASSERT(j.getRegexPattern("missing").empty());
+    ASSERT(!j.getRegex("missing", a, b));
+  }
+  // 6) random sweep: makeRegex <-> accessors exact inverse (no NUL in p/o)
+  std::mt19937_64 rng(206);
+  const std::string alpha = "abcXYZ019 |.^$\\-+*()[]{}";
+  int checked = 0;
+  for (int it = 0; it < 5000; it++) {
+    std::string p, o;
+    size_t pl = rng() % 12, ol = rng() % 6;
+    for (size_t k = 0; k < pl; k++) p += alpha[rng() % alpha.size()];
+    for (size_t k = 0; k < ol; k++) o += alpha[rng() % alpha.size()];
+    if (p.empty()) continue;
+    auto node = asvJSONValue::makeRegex(p.c_str(), o.c_str());
+    if (!node) continue;
+    asvJSON j = docWith("r", std::move(node));
+    auto pr = j.getRegex("r");
+    ASSERT(std::string(pr.first) == p);
+    ASSERT(std::string(pr.second) == o);
+    checked++;
+  }
+  ASSERT(checked > 1000);
+}
+
 TEST(testDateTimeSentinelGuard) {
   // Wave 76: timegm's (time_t)-1 FAILURE SENTINEL. tryParseDateTime used to
   // accept every grammatically valid ISO string and store whatever timegm
@@ -52701,6 +52805,7 @@ RUN(testObjectIdHexInverse);
 RUN(testCompareIntDoubleExact);
 RUN(testMultipleOfExactIntDivisor);
 RUN(testUtf8LengthModel);
+RUN(testRegexSplitModel);
 RUN(testDateTimeSentinelGuard);
 RUN(testCppReaderEscapeSelfConsistency);
 RUN(testYamlDotFormFloats);
