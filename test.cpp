@@ -28647,6 +28647,124 @@ TEST(testObjectIdHexInverse) {
   }
 }
 
+TEST(testCompareIntDoubleExact) {
+  // SchemaValidator::compareIntDouble (schema.hpp) is the exact INT/DOUBLE
+  // ordering backend behind the four numeric bound keywords. It is private, so
+  // the comparison sign is recovered through validate():
+  //   minimum valid          <=> cmp(inst,bound) >= 0
+  //   maximum valid          <=> cmp(inst,bound) <= 0
+  //   exclusiveMinimum valid <=> cmp(inst,bound) >  0
+  //   exclusiveMaximum valid <=> cmp(inst,bound) <  0
+  // The reference is an exact mathematical comparison via floor (the library
+  // truncates toward zero - a genuinely independent path). NaN->equal is the
+  // documented contract; validateNumber guards a NaN INSTANCE separately, so
+  // the NaN path is observable only through a NaN BOUND (direction A).
+  auto refCmp = [](int64_t a, double b) -> int {
+    if (std::isnan(b)) return 0;
+    if (std::isinf(b)) return b > 0 ? -1 : 1;
+    if (b >= 9223372036854775808.0) return -1;
+    if (b < -9223372036854775808.0) return 1;
+    double fl = std::floor(b);
+    if (fl == b) {
+      int64_t ib = (int64_t)b;
+      return a < ib ? -1 : (a > ib ? 1 : 0);
+    }
+    int64_t fl_i = (int64_t)fl;
+    return a <= fl_i ? -1 : 1;
+  };
+  auto recoverCmp = [&](const asvJSONValue* inst,
+                        std::function<std::unique_ptr<asvJSONValue>()> mkBound) -> int {
+    auto wrap = [&](const char* kw) {
+      auto s = asvJSONValue::makeObject();
+      s->obj->emplace(kw, mkBound());
+      return s;
+    };
+    auto sMin = wrap("minimum");
+    auto sMax = wrap("maximum");
+    auto sExMin = wrap("exclusiveMinimum");
+    auto sExMax = wrap("exclusiveMaximum");
+    asvJSONInternal::SchemaValidator sv;
+    bool vMin = sv.validate(inst, sMin.get());
+    bool vMax = sv.validate(inst, sMax.get());
+    bool vExMin = sv.validate(inst, sExMin.get());
+    bool vExMax = sv.validate(inst, sExMax.get());
+    if (vMin && vMax && !vExMin && !vExMax) return 0;
+    if (vMin && !vMax && vExMin && !vExMax) return 1;
+    if (!vMin && vMax && !vExMin && vExMax) return -1;
+    return 99; // inconsistent: a guard fired or a defect
+  };
+  const int64_t ints[] = {
+    0, 1, -1, 2, -2, 5, -5, 100, 1023, 1024,
+    4503599627370496LL, 4503599627370497LL,
+    9007199254740992LL, 9007199254740993LL, 9007199254740994LL,
+    -9007199254740992LL, -9007199254740993LL,
+    4611686018427387904LL,
+    9223372036854775807LL, 9223372036854775806LL,
+    -9223372036854775807LL - 1, -9223372036854775806LL,
+    9223372036854774784LL,
+  };
+  const double dbls[] = {
+    0.0, -0.0, 0.5, -0.5, 1.0, -1.0, 2.0, 5.5, -5.5,
+    4.9999999, 5.0000001, 1023.5, 1024.0,
+    4503599627370496.0, 4503599627370497.0,
+    9007199254740992.0, 9007199254740994.0,
+    9223372036854775808.0, -9223372036854775808.0, 9223372036854774784.0,
+    1e18, 1e19, 1e300, -1e300,
+    std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity(),
+    std::nan(""),
+    std::numeric_limits<double>::denorm_min(), -std::numeric_limits<double>::denorm_min(),
+    (std::numeric_limits<double>::max)(), -(std::numeric_limits<double>::max)(),
+    0.1, 0.3,
+  };
+  // Direction A: INT instance vs DOUBLE bound -> compareNumbers == compareIntDouble(a,b).
+  for (int64_t a : ints)
+    for (double b : dbls) {
+      auto inst = asvJSONValue::makeInt(a);
+      int got = recoverCmp(inst.get(), [&]() { return asvJSONValue::makeDouble(b); });
+      ASSERT_EQ(got, refCmp(a, b));
+    }
+  // Direction B: DOUBLE instance vs INT bound -> compareNumbers == -compareIntDouble(bound,inst).
+  // A NaN instance is rejected by validateNumber's NaN guard before compareNumbers,
+  // so it is skipped (the NaN->equal contract is covered by direction A's NaN bound).
+  for (double d : dbls) {
+    if (std::isnan(d)) continue;
+    for (int64_t i : ints) {
+      auto inst = asvJSONValue::makeDouble(d);
+      int got = recoverCmp(inst.get(), [&]() { return asvJSONValue::makeInt(i); });
+      ASSERT_EQ(got, -refCmp(i, d));
+    }
+  }
+  // Random sweep, direction A: full-range int64 x interesting doubles.
+  std::mt19937_64 rng(203);
+  auto rndInt = [&]() {
+    uint64_t r = rng();
+    int shift = (int)(r % 64);
+    int64_t v = (int64_t)(r >> shift);
+    if (r & 1) v = -v;
+    return v;
+  };
+  auto rndDbl = [&]() {
+    int kind = (int)(rng() % 5);
+    if (kind == 0) return (double)(int64_t)rng();
+    if (kind == 1) return (double)(int64_t)rng() + 0.5;
+    if (kind == 2) { double x = (double)(int64_t)rng(); return x + (rng() & 1 ? 0.25 : -0.25); }
+    if (kind == 3) { uint64_t bits = rng(); double d; std::memcpy(&d, &bits, 8); return d; }
+    return (double)(int64_t)(rng() % 1000000) / 7.0;
+  };
+  for (int it = 0; it < 5000; it++) {
+    int64_t a = rndInt(); double b = rndDbl();
+    auto inst = asvJSONValue::makeInt(a);
+    int got = recoverCmp(inst.get(), [&]() { return asvJSONValue::makeDouble(b); });
+    ASSERT_EQ(got, refCmp(a, b));
+  }
+  for (int it = 0; it < 2000; it++) {
+    double d = rndDbl(); if (std::isnan(d)) continue; int64_t i = rndInt();
+    auto inst = asvJSONValue::makeDouble(d);
+    int got = recoverCmp(inst.get(), [&]() { return asvJSONValue::makeInt(i); });
+    ASSERT_EQ(got, -refCmp(i, d));
+  }
+}
+
 TEST(testDateTimeSentinelGuard) {
   // Wave 76: timegm's (time_t)-1 FAILURE SENTINEL. tryParseDateTime used to
   // accept every grammatically valid ISO string and store whatever timegm
@@ -52465,6 +52583,7 @@ RUN(testPlistEntityEscapeInverse);
 RUN(testJsonPointerEscapeInverse);
 RUN(testXmlPinPredicateMirror);
 RUN(testObjectIdHexInverse);
+RUN(testCompareIntDoubleExact);
 RUN(testDateTimeSentinelGuard);
 RUN(testCppReaderEscapeSelfConsistency);
 RUN(testYamlDotFormFloats);
