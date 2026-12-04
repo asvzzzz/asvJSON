@@ -2921,6 +2921,126 @@ TEST(testRawNodeMutationMatrix) {
 	}
 }
 
+TEST(testObjectMapOrderModel) {
+	// The default ObjectMapT (the value-level o->obj map) is insertion-ordered
+	// with hole-punched erase + bulk compaction (AGENTS "Default ObjectMap").
+	// sw65 stress-tested it against std::map (40k ops) but never pinned the
+	// ORDER MODEL as a clean table. Pin: iteration visits live entries in
+	// insertion order; update-in-place never moves an entry; emplace on an
+	// existing key is keep-first (std semantics, no replace, no move); erase
+	// punches a hole (iteration skips it, size()/empty() count live, count()
+	// drops); re-inserting an erased key APPENDS a fresh entry at the END;
+	// erasing the first live key advances begin(); erase-all -> empty -> reusable;
+	// bulk compaction (holes rival live) keeps order; erase(iterator) returns the
+	// next live iterator; operator[] on a missing key creates it (appended).
+	auto keys = [](asvJSONValue* o) {
+		std::string s;
+		for (auto& kv : *o->obj) { if (!s.empty()) s += ","; s += kv.first; }
+		return s;
+	};
+	// (1) insertion order
+	{
+		auto o = asvJSONValue::makeObject();
+		o->obj->emplace("a", asvJSONValue::makeInt(1));
+		o->obj->emplace("b", asvJSONValue::makeInt(2));
+		o->obj->emplace("c", asvJSONValue::makeInt(3));
+		ASSERT(keys(o.get()) == "a,b,c");
+		ASSERT(o->obj->size() == 3);
+	}
+	// (2) update-in-place never moves
+	{
+		auto o = asvJSONValue::makeObject();
+		o->obj->emplace("a", asvJSONValue::makeInt(1));
+		o->obj->emplace("b", asvJSONValue::makeInt(2));
+		o->obj->emplace("c", asvJSONValue::makeInt(3));
+		o->obj->insert_or_assign(std::string_view("b"), asvJSONValue::makeInt(20));
+		ASSERT(keys(o.get()) == "a,b,c");
+		ASSERT(o->obj->find("b")->second->getInt() == 20);
+	}
+	// (3) emplace on an existing key is keep-first (no replace, no move)
+	{
+		auto o = asvJSONValue::makeObject();
+		o->obj->emplace("a", asvJSONValue::makeInt(1));
+		o->obj->emplace("b", asvJSONValue::makeInt(2));
+		o->obj->emplace("a", asvJSONValue::makeInt(99));
+		ASSERT(keys(o.get()) == "a,b");
+		ASSERT(o->obj->find("a")->second->getInt() == 1);
+		ASSERT(o->obj->size() == 2);
+	}
+	// (4) erase punches a hole; iteration skips it; size counts live
+	{
+		auto o = asvJSONValue::makeObject();
+		o->obj->emplace("a", asvJSONValue::makeInt(1));
+		o->obj->emplace("b", asvJSONValue::makeInt(2));
+		o->obj->emplace("c", asvJSONValue::makeInt(3));
+		o->obj->erase(std::string("b"));
+		ASSERT(keys(o.get()) == "a,c");
+		ASSERT(o->obj->size() == 2 && !o->obj->empty());
+		ASSERT(o->obj->count("b") == 0);
+	}
+	// (5) re-inserting an erased key appends at the END
+	{
+		auto o = asvJSONValue::makeObject();
+		o->obj->emplace("a", asvJSONValue::makeInt(1));
+		o->obj->emplace("b", asvJSONValue::makeInt(2));
+		o->obj->emplace("c", asvJSONValue::makeInt(3));
+		o->obj->erase(std::string("b"));
+		o->obj->emplace("b", asvJSONValue::makeInt(22));
+		ASSERT(keys(o.get()) == "a,c,b");
+		ASSERT(o->obj->find("b")->second->getInt() == 22);
+	}
+	// (6) erasing the first live key advances begin()
+	{
+		auto o = asvJSONValue::makeObject();
+		o->obj->emplace("a", asvJSONValue::makeInt(1));
+		o->obj->emplace("b", asvJSONValue::makeInt(2));
+		o->obj->erase(std::string("a"));
+		ASSERT(keys(o.get()) == "b");
+		ASSERT(o->obj->begin()->first == "b");
+	}
+	// (7) erase-all -> empty -> reusable
+	{
+		auto o = asvJSONValue::makeObject();
+		o->obj->emplace("a", asvJSONValue::makeInt(1));
+		o->obj->emplace("b", asvJSONValue::makeInt(2));
+		o->obj->erase(std::string("a"));
+		o->obj->erase(std::string("b"));
+		ASSERT(o->obj->empty() && o->obj->size() == 0);
+		o->obj->emplace("z", asvJSONValue::makeInt(26));
+		ASSERT(keys(o.get()) == "z" && o->obj->size() == 1);
+	}
+	// (8) bulk compaction keeps order; re-inserted keys append in order
+	{
+		auto o = asvJSONValue::makeObject();
+		for (int i = 0; i < 40; i++) o->obj->emplace("k" + std::to_string(i), asvJSONValue::makeInt(i));
+		for (int i = 0; i < 40; i += 2) o->obj->erase(std::string("k" + std::to_string(i)));
+		std::string expect;
+		for (int i = 1; i < 40; i += 2) { if (!expect.empty()) expect += ","; expect += "k" + std::to_string(i); }
+		ASSERT(keys(o.get()) == expect);
+		ASSERT(o->obj->size() == 20);
+		for (int i = 0; i < 40; i += 2) o->obj->emplace("k" + std::to_string(i), asvJSONValue::makeInt(i));
+		for (int i = 0; i < 40; i += 2) expect += ",k" + std::to_string(i);
+		ASSERT(keys(o.get()) == expect);
+		ASSERT(o->obj->size() == 40);
+	}
+	// (9) erase(iterator) returns the next live iterator
+	{
+		auto o = asvJSONValue::makeObject();
+		o->obj->emplace("a", asvJSONValue::makeInt(1));
+		o->obj->emplace("b", asvJSONValue::makeInt(2));
+		o->obj->emplace("c", asvJSONValue::makeInt(3));
+		auto nxt = o->obj->erase(o->obj->find("b"));
+		ASSERT(nxt != o->obj->end() && nxt->first == "c");
+	}
+	// (10) operator[] on a missing key creates it (appended)
+	{
+		auto o = asvJSONValue::makeObject();
+		o->obj->emplace("a", asvJSONValue::makeInt(1));
+		(*o->obj)["b"] = asvJSONValue::makeInt(2);
+		ASSERT(keys(o.get()) == "a,b" && o->obj->size() == 2);
+	}
+}
+
 TEST(testValueAccessorMatrix) {
 	// The asvJSONValue accessors are noexcept and type-gated: each returns the
 	// stored value ONLY for its matching type and a safe default otherwise.
@@ -50977,6 +51097,7 @@ int main() {
 	RUN(testJsonProxyMatrix);
 	RUN(testGetNestedPathMatrix);
 	RUN(testRawNodeMutationMatrix);
+	RUN(testObjectMapOrderModel);
 	RUN(testValueAccessorMatrix);
 	RUN(testDocumentMutationMatrix);
 	RUN(testApplyPatchOpsMatrix);
