@@ -29123,6 +29123,93 @@ TEST(testMakeDateTimeNormalization) {
   }
 }
 
+TEST(testXmlSanitizeNameModel) {
+  // xmlSanitizeElementName (detail/escape.hpp) turns a JSON key into an XML/SVG
+  // element (or attribute) name. The rule: every byte that is not alnum, '-',
+  // '_', ':', '.' or a UTF-8 lead/continuation (>= 0x80) becomes '_'; an empty
+  // result or one starting with a digit or '-' gets the "item" prefix; a key
+  // past XML_MAX_NAME_LEN throws. Wave 87 walked 22 hostile keys end-to-end;
+  // this pins the MODEL over every byte + random + idempotence + the cap.
+  auto model = [](std::string_view key) {
+    std::string name;
+    name.reserve(key.size());
+    for (unsigned char c : key) {
+      bool ok = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                c == '-' || c == '_' || c == ':' || c == '.' || c >= 0x80;
+      name += ok ? (char)c : '_';
+    }
+    if (name.empty() || (name[0] >= '0' && name[0] <= '9') || name[0] == '-')
+      name = "item" + name;
+    return name;
+  };
+  auto check = [&](std::string_view key) {
+    std::string got = asvJSONInternal::xmlSanitizeElementName(key);
+    ASSERT_EQ(got, model(key));
+    // I2: output is a valid name for this parser's grammar and never starts
+    // with a digit or '-'.
+    for (unsigned char c : got) {
+      bool ok = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                c == '-' || c == '_' || c == ':' || c == '.' || c >= 0x80;
+      ASSERT(ok);
+    }
+    ASSERT(!(got[0] >= '0' && got[0] <= '9') && got[0] != '-');
+    // I3: idempotence.
+    ASSERT_EQ(asvJSONInternal::xmlSanitizeElementName(got), got);
+  };
+  for (int i = 0; i < 256; i++) { char c = (char)i; check(std::string_view(&c, 1)); }
+  const char* fixed[] = {
+    "", "a", "1", "-", "-a", "1st", "k[0]", "a b", "@x", "x y", "]]>",
+    "a$b", "a#b", "a!b", "a~b", "a\\b", "a/b", "a:b", "a.b", "a-b", "a_b",
+    "a\tb", "a\nb", "a\rb", "  ", "...", ":::", "---", "0", "9", "00",
+    "ключ", "a\x01" "b", "x\xff", "a&b", "a<b", "a>b", "a\"b", "a'b",
+    "item", "item1", "itemx", "1item", "-item", "_x", ".x", ":x",
+  };
+  for (auto s : fixed) check(std::string_view(s));
+  { const char n1[] = {'a', 0, 'b'}; check(std::string_view(n1, 3)); }
+  { const char n2[] = {0}; check(std::string_view(n2, 1)); }
+  { const char n3[] = {'1', 0}; check(std::string_view(n3, 2)); }
+  std::mt19937_64 rng(209);
+  const unsigned char vocab[] = {
+    'a','b','Z','9','0','-','_',':','.',' ','\t','\n','#','@','$','!','~',
+    '\\','/','[',']','<','>','&','"',0x01,0x7F,0x80,0xC3,0xA9,0xFF,0x00
+  };
+  const int VN = (int)sizeof(vocab);
+  for (int it = 0; it < 20000; it++) {
+    int len = (int)(rng() % 12);
+    std::string s;
+    for (int j = 0; j < len; j++) s += (char)vocab[rng() % VN];
+    check(std::string_view(s));
+  }
+  for (int it = 0; it < 10000; it++) {
+    int len = (int)(rng() % 8);
+    std::string s;
+    for (int j = 0; j < len; j++) s += (char)(rng() & 0xFF);
+    check(std::string_view(s));
+  }
+  // Length cap: exactly XML_MAX_NAME_LEN passes, +1 throws the named error.
+  {
+    std::string big(asvJSONInternal::XML_MAX_NAME_LEN, 'a');
+    ASSERT(asvJSONInternal::xmlSanitizeElementName(big).size() == asvJSONInternal::XML_MAX_NAME_LEN);
+    std::string big2(asvJSONInternal::XML_MAX_NAME_LEN + 1, 'a');
+    bool threw = false;
+    try { asvJSONInternal::xmlSanitizeElementName(big2); }
+    catch (const asvJSONError& e) { threw = true; ASSERT_EQ(std::string(e.what()), std::string("XML: name too long")); }
+    ASSERT(threw);
+  }
+  // End-to-end: the model equals the key that survives toXML -> fromXML.
+  {
+    const char* e2e[] = {"a", "1st", "k[0]", "a b", "@x", "x y", "]]>", "ключ", "a:b", "a.b"};
+    for (auto k : e2e) {
+      asvJSON j;
+      j.putInt(k, 7);
+      std::string xml = j.toXML();
+      asvJSON d;
+      ASSERT(d.fromXML(xml));
+      ASSERT(d.getRoot()->hasKey(model(k)));
+    }
+  }
+}
+
 TEST(testDateTimeSentinelGuard) {
   // Wave 76: timegm's (time_t)-1 FAILURE SENTINEL. tryParseDateTime used to
   // accept every grammatically valid ISO string and store whatever timegm
@@ -52947,6 +53034,7 @@ RUN(testUtf8LengthModel);
 RUN(testRegexSplitModel);
 RUN(testDateTimeFmtParseInverse);
 RUN(testMakeDateTimeNormalization);
+RUN(testXmlSanitizeNameModel);
 RUN(testDateTimeSentinelGuard);
 RUN(testCppReaderEscapeSelfConsistency);
 RUN(testYamlDotFormFloats);
