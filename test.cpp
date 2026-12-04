@@ -28511,6 +28511,73 @@ TEST(testJsonPointerEscapeInverse) {
   }
 }
 
+TEST(testXmlPinPredicateMirror) {
+  // xmlNeedsStringType (the encoder's type="string" pin predicate) is a PURE
+  // textual mirror of xmlDetectValue (the decoder's bare-text type decision) --
+  // axis 19 fixed the predicate to be flag-aware, this pins the mirror as two
+  // TOTAL invariants over a large corpus (probe sw201: 250k rows, 0 fails).
+  //   I1 (plain STRING source, raw=false): the encoder pins exactly when the
+  //      bare spelling would NOT restore a plain STRING (type change OR a
+  //      raw_number flag GAIN): pin(s,false) == !(dec(s) is STRING && !raw).
+  //   I2 (raw STRING source, raw=true): the flag can never be restored, so the
+  //      encoder pins exactly when the bare spelling would change the TYPE away
+  //      from STRING: pin(s,true) == !(dec(s) is STRING).
+  auto check = [&](const std::string& s) {
+    auto dec = asvJSONInternal::xmlDetectValue(std::string_view(s));
+    ASSERT(dec != nullptr);
+    bool decIsString = (dec->type == asvJSONValue::STRING);
+    bool decRaw = dec->raw_number;
+    ASSERT(asvJSONInternal::xmlNeedsStringType(std::string_view(s), false)
+           == !(decIsString && !decRaw));
+    ASSERT(asvJSONInternal::xmlNeedsStringType(std::string_view(s), true)
+           == !decIsString);
+  };
+  // every single byte
+  for (int b = 0; b < 256; b++) check(std::string(1, (char)b));
+  // curated numeric / edge literals (the shapes the predicate branches on)
+  const char* fixed[] = {
+    "", "true", "TRUE", "false", "FALSE", "null", "NULL", "True", "False",
+    "0", "-0", "1", "-1", "42", "007", "-042", "0x10", "+5",
+    "3.14", "-3.14", "0.5", "-0.5", ".5", "5.", "1e3", "1E3", "1e+5", "1e-5",
+    "1e999", "-1e999", "1e-999", "5.0", "100000.0",
+    "18446744073709551615", "9223372036854775807", "-9223372036854775808",
+    "9223372036854775808", "-9223372036854775809",
+    "0.428571428571428554", "0.42857142857142855", "1.7976931348623157e+308",
+    "nan", "inf", "-inf", "NaN", "Infinity", "1_0", "1,5",
+    " 5", "5 ", "5x", "x5", "--1", "-", "+", ".", "e5", "1.2.3",
+    "2024-01-01T00:00:00Z", "00", "-00", "0.0", "-0.0", "0e0",
+    "123456789012345678901", "0.000123", "100", "1001", "1010",
+  };
+  for (auto s : fixed) check(s);
+  // random hostile strings over a numeric-heavy alphabet + full bytes
+  std::mt19937_64 rng(201);
+  const char* alpha = "0123456789.eE+-_xXaAbBcCdDfFnNtTruels \t";
+  size_t alphaLen = std::string(alpha).size();
+  for (int it = 0; it < 40000; it++) {
+    std::string s;
+    size_t n = rng() % 14;
+    for (size_t k = 0; k < n; k++) s += alpha[rng() % alphaLen];
+    check(s);
+  }
+  for (int it = 0; it < 10000; it++) {
+    std::string s;
+    size_t n = rng() % 10;
+    for (size_t k = 0; k < n; k++) s += (char)(rng() & 0xff);
+    check(s);
+  }
+  // Spot-check the documented decisions (the reason the predicate exists).
+  // A plain STRING "5" must be pinned (bare re-reads INT); a plain STRING "007"
+  // must stay bare (bare re-reads the same plain STRING); an overflow literal
+  // stays bare for a raw node (bare restores STRING+raw) but is pinned for a
+  // plain node (bare would GAIN the flag).
+  ASSERT(asvJSONInternal::xmlNeedsStringType("5", false) == true);
+  ASSERT(asvJSONInternal::xmlNeedsStringType("007", false) == false);
+  ASSERT(asvJSONInternal::xmlNeedsStringType("18446744073709551615", false) == true);
+  ASSERT(asvJSONInternal::xmlNeedsStringType("18446744073709551615", true) == false);
+  ASSERT(asvJSONInternal::xmlNeedsStringType("3.14", false) == true);
+  ASSERT(asvJSONInternal::xmlNeedsStringType("1e999", false) == false);
+}
+
 TEST(testDateTimeSentinelGuard) {
   // Wave 76: timegm's (time_t)-1 FAILURE SENTINEL. tryParseDateTime used to
   // accept every grammatically valid ISO string and store whatever timegm
@@ -52327,6 +52394,7 @@ RUN(testUtf8ValidatorExhaustive);
 RUN(testJsonEscapeUnescapeInverse);
 RUN(testPlistEntityEscapeInverse);
 RUN(testJsonPointerEscapeInverse);
+RUN(testXmlPinPredicateMirror);
 RUN(testDateTimeSentinelGuard);
 RUN(testCppReaderEscapeSelfConsistency);
 RUN(testYamlDotFormFloats);
