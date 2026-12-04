@@ -3660,6 +3660,77 @@ TEST(testDiffOrderInsensitiveConsistency) {
 	}
 }
 
+TEST(testArrayDiffPositionalModel) {
+	// Axis 78: diff() walks two ARRAYs POSITIONALLY by index. The op SEQUENCE is
+	// load-bearing: trailing removals are collected and flushed in REVERSE (RFC
+	// 6902 4.2 - a remove shifts every later element left, so an ascending run of
+	// removes is unappliable once more than one element is dropped), growth adds
+	// are emitted ASCENDING, a changed shared index is a replace, and an OBJECT
+	// child recurses with its own removes-first ordering. Pin the exact op+path
+	// sequence against an independent positional model AND that applyPatch
+	// reproduces the target.
+	struct Exp { const char* op; const char* path; };
+	auto seqOf = [](const asvJSON& d) {
+	  std::vector<std::pair<std::string,std::string>> v;
+	  auto* r = d.getRoot();
+	  if (r && r->type == asvJSONValue::ARRAY)
+	    for (size_t i = 0; i < r->arr->size(); i++) {
+	      auto* op = (*r->arr)[i].get();
+	      v.emplace_back(op->get("op") ? op->get("op")->getString() : "",
+	                   op->get("path") ? op->get("path")->getString() : "");
+	    }
+	  return v;
+	};
+	struct Row { const char* a; const char* b; Exp exp[4]; int n; };
+	Row rows[] = {
+	  {R"([1,2,3,4])", R"([1])", {{"remove","/3"},{"remove","/2"},{"remove","/1"},{"",""}}, 3},
+	  {R"([1,2])", R"([1,2,3,4])", {{"add","/2"},{"add","/3"},{"",""},{"",""}}, 2},
+	  {R"([1,2,3])", R"([9,2,3])", {{"replace","/0"},{"",""},{"",""},{"",""}}, 1},
+	  {R"([1,2,3])", R"([1,5])", {{"replace","/1"},{"remove","/2"},{"",""},{"",""}}, 2},
+	  {R"([])", R"([1,2])", {{"add","/0"},{"add","/1"},{"",""},{"",""}}, 2},
+	  {R"([1,2])", R"([])", {{"remove","/1"},{"remove","/0"},{"",""},{"",""}}, 2},
+	  {R"([1,2,3,4,5])", R"([1,9,3])", {{"replace","/1"},{"remove","/4"},{"remove","/3"},{"",""}}, 3},
+	  {R"([{"x":1}])", R"([{"x":2}])", {{"replace","/0/x"},{"",""},{"",""},{"",""}}, 1},
+	  {R"([{"x":1,"y":2}])", R"([{"x":1}])", {{"remove","/0/y"},{"",""},{"",""},{"",""}}, 1},
+	  {R"([{"x":1}])", R"([{"x":1,"z":3}])", {{"add","/0/z"},{"",""},{"",""},{"",""}}, 1},
+	  {R"([{"a":1,"b":2}])", R"([{"b":2,"c":3}])", {{"remove","/0/a"},{"add","/0/c"},{"",""},{"",""}}, 2},
+	  {R"([1,2])", R"([1,2])", {{"",""},{"",""},{"",""},{"",""}}, 0},
+	};
+	for (auto& rw : rows) {
+	  asvJSON a, b;
+	  ASSERT(a.parse(rw.a) && b.parse(rw.b));
+	  asvJSON d = a.diff(b);
+	  auto got = seqOf(d);
+	  ASSERT(got.size() == (size_t)rw.n);
+	  for (int i = 0; i < rw.n && i < (int)got.size(); i++) {
+	    ASSERT(got[i].first == rw.exp[i].op);
+	    ASSERT(got[i].second == rw.exp[i].path);
+	  }
+	  // applyPatch reproduces the target
+	  bool applied = a.applyPatch(d);
+	  ASSERT(applied && a.getRoot() && b.getRoot() && *a.getRoot() == *b.getRoot());
+	}
+	// Deterministic random sweep: every positional pair reproduces the target and
+	// the patch re-parses (valid RFC 6902 array).
+	auto rnd = [](uint32_t& s) { s = s * 1664525u + 1013904223u; return (s >> 16); };
+	for (int trial = 0; trial < 2000; trial++) {
+	  uint32_t s = (uint32_t)trial * 2654435761u + 1u;
+	  std::string A = "[", B = "[";
+	  int na = rnd(s) % 6, nb = rnd(s) % 6;
+	  for (int i = 0; i < na; i++) { if (i) A += ","; int k = rnd(s) % 4; A += (k==0)?"1":(k==1)?"2":(k==2)?"\"x\"":"{\"x\":1}"; }
+	  for (int i = 0; i < nb; i++) { if (i) B += ","; int k = rnd(s) % 4; B += (k==0)?"1":(k==1)?"2":(k==2)?"\"x\"":"{\"x\":1}"; }
+	  A += "]"; B += "]";
+	  asvJSON a, b;
+	  ASSERT(a.parse(A) && b.parse(B));
+	  asvJSON d = a.diff(b);
+	  std::string txt = d.serialize();
+	  asvJSON pp;
+	  ASSERT(pp.parse(txt));
+	  bool applied = a.applyPatch(pp);
+	  ASSERT(applied && a.getRoot() && b.getRoot() && *a.getRoot() == *b.getRoot());
+	}
+}
+
 TEST(testDiffSetFlagReplace) {
 	// Axis 56: a yaml_set flag difference is invisible to the member-wise diff
 	// recursion (the flag is not a member), so a nested set-vs-plain-map (or a
@@ -51659,6 +51730,7 @@ int main() {
 	RUN(testDeepTreeIterativeTeardown);
 	RUN(testOperatorEqualEquivalence);
 	RUN(testDiffOrderInsensitiveConsistency);
+	RUN(testArrayDiffPositionalModel);
 	RUN(testDiffSetFlagReplace);
 	RUN(testMergePatchProperties);
 	RUN(testMergeSpecialTypeTransport);
