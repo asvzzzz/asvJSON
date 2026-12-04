@@ -29512,6 +29512,146 @@ TEST(testYamlScalarQuotingModel) {
   }
 }
 
+TEST(testTomlEscapeKeyModel) {
+  // The TOML string-escape + bare-key model (formats/toml.hpp): tomlEscapeStr
+  // wraps a STRING in a basic string, escaping " \ \n \t \r \b \f, DEL as \u007F,
+  // and any other C0 control as \uXXXX (>= 0x20 bytes pass through raw);
+  // tomlQuoteKey returns the key bare when every byte is alnum/_/- (empty -> ""),
+  // otherwise a quoted key with the same escape table (controls AND DEL -> \uXXXX),
+  // and throws "TOML: key too long" past MAX_STRING_LEN. The model is pinned over
+  // every byte + a hostile table + random. The end-to-end invariant is that a
+  // valid-UTF-8 value survives toTOML()->fromTOML() with its TEXT preserved; the
+  // one documented exception (toml.hpp:17-25) is a fully-offset RFC3339 string,
+  // which TOML writes as a quoted string and the core re-types as DATETIME (the
+  // text is preserved, only the type changes). Keys always survive as keys.
+  auto mEscape = [](std::string_view s) {
+    std::string out = "\"";
+    for (char c : s) {
+      switch (c) {
+        case '"': out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\n': out += "\\n"; break;
+        case '\t': out += "\\t"; break;
+        case '\r': out += "\\r"; break;
+        case '\b': out += "\\b"; break;
+        case '\f': out += "\\f"; break;
+        case '\x7F': out += "\\u007F"; break;
+        default: {
+          unsigned char u = (unsigned char)c;
+          if (u < 0x20) { char b[8]; snprintf(b, sizeof b, "\\u%04x", u); out += b; }
+          else out += c;
+        }
+      }
+    }
+    out += '"'; return out;
+  };
+  auto mBare = [](std::string_view k) {
+    if (k.empty()) return false;
+    for (char c : k) if (!(std::isalnum((unsigned char)c) || c == '_' || c == '-')) return false;
+    return true;
+  };
+  auto mQuoteKey = [&](std::string_view key) {
+    if (key.empty()) return std::string("\"\"");
+    if (mBare(key)) return std::string(key);
+    std::string out = "\"";
+    for (char c : key) {
+      if (c=='"') out += "\\\""; else if (c=='\\') out += "\\\\";
+      else if (c=='\n') out += "\\n"; else if (c=='\t') out += "\\t"; else if (c=='\r') out += "\\r";
+      else if (c=='\b') out += "\\b"; else if (c=='\f') out += "\\f";
+      else { unsigned char u=(unsigned char)c; if (u<0x20||u==0x7F){char b[8];snprintf(b,sizeof b,"\\u%04x",u);out+=b;} else out+=c; }
+    }
+    out += '"'; return out;
+  };
+  auto jsonEsc = [](std::string_view s) {
+    std::string o;
+    for (unsigned char c : s) {
+      if (c=='"'||c=='\\'){o+='\\';o+=(char)c;}
+      else if(c=='\n')o+="\\n"; else if(c=='\t')o+="\\t"; else if(c=='\r')o+="\\r";
+      else if(c=='\b')o+="\\b"; else if(c=='\f')o+="\\f";
+      else if(c<0x20){char b[8];snprintf(b,sizeof b,"\\u%04x",c);o+=b;}
+      else o+=(char)c;
+    }
+    return o;
+  };
+  auto valRT = [&](std::string_view sv) {
+    if (!isValidUTF8(reinterpret_cast<const uint8_t*>(sv.data()), sv.size())) return true; // text-format loss
+    std::string s(sv);
+    asvJSON src; if (!src.parse("{\"k\":\"" + jsonEsc(s) + "\"}")) return false;
+    std::string t; try { t = src.toTOML(); } catch (...) { return false; }
+    asvJSON back; if (!back.fromTOML(t)) return false;
+    asvJSONValue* m = back.get("k");
+    if (!m) return false;
+    if (m->type == asvJSONValue::STRING) return m->getStringView() == s;
+    if (m->type == asvJSONValue::DATETIME) { // documented offset-datetime re-type, text preserved
+      std::string r; fmtDateTimeVal(m->timestamp, m->datetime_ms, r, m->tz_offset_min);
+      return r == s;
+    }
+    return false;
+  };
+  auto keyRT = [&](std::string_view kv) {
+    if (kv.empty()) return true;
+    if (!isValidUTF8(reinterpret_cast<const uint8_t*>(kv.data()), kv.size())) return true;
+    std::string k(kv);
+    asvJSON src; if (!src.parse("{\"" + jsonEsc(k) + "\":1}")) return false;
+    std::string t; try { t = src.toTOML(); } catch (...) { return false; }
+    asvJSON back; if (!back.fromTOML(t)) return false;
+    asvJSONValue* m = back.get(k);
+    return m && m->type == asvJSONValue::INT;
+  };
+  auto check = [&](std::string_view s) {
+    ASSERT_EQ(asvJSONInternal::tomlEscapeStr(s), mEscape(s));
+    if (s.size() <= asvJSONValue::MAX_STRING_LEN) {
+      std::string gq = asvJSONInternal::tomlQuoteKey(std::string(s));
+      ASSERT_EQ(gq, mQuoteKey(s));
+      ASSERT((gq == std::string(s)) == mBare(s)); // bare iff the model says bare
+    }
+    ASSERT(valRT(s));
+    ASSERT(keyRT(s));
+  };
+  for (int i = 0; i < 256; i++) { char c = (char)i; check(std::string_view(&c, 1)); }
+  const char* fixed[] = {
+    "", "a", "abc", "key", "hello world", " leading", "trailing ", "a b",
+    "a\tb", "a\nb", "a\rb", "a\bb", "a\fb", "a\x7f" "b", "a\x01" "b", "a\x1f" "b",
+    "quote\"here", "back\\slash", "line1\nline2\nline3", "trailing\n", "\nleading",
+    "ключ", "ключ поле", "aé", "a:b", "a.b", "a,b", "a#b", "a=b", "a[b", "a{b",
+    "123", "true", "false", "null", "1.5", "2020-01-01", "1979-05-27T07:32:00Z",
+    "1979-05-27T07:32:00", "07:32:00", "-", "_", "a-b", "a_b", "aB9", "9a", "--",
+    "inf", "nan", "0x10", "007", "+5", ".5",
+  };
+  for (auto s : fixed) check(std::string_view(s));
+  { const char n1[] = {'a', 0, 'b'}; check(std::string_view(n1, 3)); }
+  { const char n2[] = {0}; check(std::string_view(n2, 1)); }
+  std::mt19937_64 rng(212);
+  const unsigned char vocab[] = {
+    'a','b','c','X','Y','Z','_','0','1','9',' ','-','.',':',',','[',']','{','}','#','&','*','!','|','>','\'','"','%','@','`','\\','\t','\n',0x01,0x7F,0xC3,0xA9,0x00
+  };
+  const int VN = (int)sizeof(vocab);
+  for (int it = 0; it < 30000; it++) {
+    int len = (int)(rng() % 12);
+    std::string s;
+    for (int j = 0; j < len; j++) s += (char)vocab[rng() % VN];
+    check(std::string_view(s));
+  }
+  for (int it = 0; it < 20000; it++) {
+    int len = (int)(rng() % 10);
+    std::string s;
+    for (int j = 0; j < len; j++) s += (char)(rng() & 0xFF);
+    check(std::string_view(s));
+  }
+  // Length cap: a key past MAX_STRING_LEN throws the named error.
+  {
+    std::string big(asvJSONValue::MAX_STRING_LEN + 1, 'a');
+    bool threw = false;
+    try { asvJSONInternal::tomlQuoteKey(big); }
+    catch (const asvJSONError& e) { threw = true; ASSERT_EQ(std::string(e.what()), std::string("TOML: key too long")); }
+    ASSERT(threw);
+    std::string ok(asvJSONValue::MAX_STRING_LEN, 'a');
+    bool ok2 = true;
+    try { asvJSONInternal::tomlQuoteKey(ok); } catch (...) { ok2 = false; }
+    ASSERT(ok2);
+  }
+}
+
 TEST(testDateTimeSentinelGuard) {
   // Wave 76: timegm's (time_t)-1 FAILURE SENTINEL. tryParseDateTime used to
   // accept every grammatically valid ISO string and store whatever timegm
@@ -53339,6 +53479,7 @@ RUN(testMakeDateTimeNormalization);
 RUN(testXmlSanitizeNameModel);
 RUN(testCppNameSanitizerModel);
 RUN(testYamlScalarQuotingModel);
+RUN(testTomlEscapeKeyModel);
 RUN(testDateTimeSentinelGuard);
 RUN(testCppReaderEscapeSelfConsistency);
 RUN(testYamlDotFormFloats);
