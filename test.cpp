@@ -28984,6 +28984,92 @@ TEST(testRegexSplitModel) {
   ASSERT(checked > 1000);
 }
 
+TEST(testDateTimeFmtParseInverse) {
+  // fmtDateTimeVal (the formatter) and tryParseDateTime (the parser) are an
+  // inverse pair: for any (timestamp, ms, tz_offset_min) the formatter renders
+  // ISO-8601 text and the parser must restore the EXACT triple, or the text is
+  // the literal "null" (the documented out-of-window degrade), which the parser
+  // must then reject. The platform window is MSVC-specific (gmtimeSafe epoch
+  // -43200..32536850399, _mkgmtime64 years 1970..3000; glibc wider), so the
+  // test asserts the INVARIANT (restore-or-null-degrade), never the exact
+  // window boundary - a value the formatter renders must always re-read.
+  auto roundTrip = [](time_t ts, int ms, int tz) {
+    std::string text;
+    fmtDateTimeVal(ts, ms, text, tz);
+    if (text == "null") {
+      // out-of-window degrade: the literal must NOT parse as a datetime
+      time_t o = 0; int m = -1, t = -1;
+      ASSERT_MSG(!tryParseDateTime(text, o, &m, &t), "null-degrade must not parse");
+      return;
+    }
+    time_t o = 0; int m = -12345, t = -12345;
+    ASSERT_MSG(tryParseDateTime(text, o, &m, &t), text.c_str());
+    ASSERT_MSG(o == ts, text.c_str());
+    ASSERT_MSG(m == ms, text.c_str());
+    ASSERT_MSG(t == tz, text.c_str());
+  };
+  const int mss[] = {0, 1, 5, 9, 10, 11, 99, 100, 101, 500, 900, 999};
+  const int tzs[] = {0, 1, -1, 30, -30, 45, -45, 59, -59, 60, -60, 300, -300,
+                     330, -330, 540, -540, 780, -780, 840, -840, 855, -855,
+                     720, -720, 765, -765};
+  const long long tsv[] = {
+    0, 1, -1, 86399, 86400,
+    951782400LL,        // 2000-02-29T00:00:00Z (leap day)
+    1700000000LL, 1704067199LL, 1704067200LL,
+    1000000000000LL,    // far future (out of window on MSVC)
+    -1000000000000LL,   // far past (out of window)
+    2147483647LL, 2147483648LL,
+    32503679999LL, 32503680000LL,  // ~3000 boundary band
+  };
+  for (long long ts : tsv)
+    for (int ms : mss)
+      for (int tz : tzs)
+        roundTrip((time_t)ts, ms, tz);
+
+  // Known epoch anchors: decode-only, pin the epoch arithmetic (UTC = local - offset).
+  struct { const char* s; long long epoch; int ms; int tz; } anchors[] = {
+    {"1970-01-01T00:00:00Z", 0, 0, 0},
+    {"1970-01-01T00:00:01Z", 1, 0, 0},
+    {"2000-02-29T12:30:45Z", 951827445, 0, 0},
+    {"2024-01-01T00:00:00.123Z", 1704067200, 123, 0},
+    {"2024-01-01T05:30:00+05:30", 1704067200, 0, 330},
+    {"2023-12-31T18:30:00-05:30", 1704067200, 0, -330},
+  };
+  for (auto& a : anchors) {
+    time_t o = 0; int m = -1, t = -1;
+    ASSERT_MSG(tryParseDateTime(a.s, o, &m, &t), a.s);
+    ASSERT_EQ((long long)o, a.epoch);
+    ASSERT_EQ(m, a.ms);
+    ASSERT_EQ(t, a.tz);
+  }
+
+  // Documented leniencies (decode-only, the formatter never writes these):
+  {
+    time_t o; int m = -1, t = -1;
+    ASSERT(tryParseDateTime("2024-01-01T00:00:00.Z", o, &m, &t));
+    ASSERT_EQ(m, 0); ASSERT_EQ(t, 0);
+  }
+  {
+    time_t o; int m = -1, t = -1;
+    ASSERT(tryParseDateTime("2024-01-01T00:00:00+13:", o, &m, &t));
+    ASSERT_EQ(t, 780);
+  }
+  {
+    time_t o; int m = -1, t = -1;
+    ASSERT(tryParseDateTime("2024-01-01T00:00:00.123456Z", o, &m, &t));
+    ASSERT_EQ(m, 123); // >3 fractional digits truncated, not rounded
+  }
+  // Rejections: nonexistent day, bad month, out-of-range hour/offset, no tz marker.
+  {
+    time_t o; int m = -1;
+    ASSERT(!tryParseDateTime("2024-02-30T00:00:00Z", o, &m, nullptr));
+    ASSERT(!tryParseDateTime("2024-13-01T00:00:00Z", o, &m, nullptr));
+    ASSERT(!tryParseDateTime("2024-01-01T24:00:00Z", o, &m, nullptr));
+    ASSERT(!tryParseDateTime("2024-01-01T00:00:00+99:00", o, &m, nullptr));
+    ASSERT(!tryParseDateTime("2024-01-01T00:00:00", o, &m, nullptr));
+  }
+}
+
 TEST(testDateTimeSentinelGuard) {
   // Wave 76: timegm's (time_t)-1 FAILURE SENTINEL. tryParseDateTime used to
   // accept every grammatically valid ISO string and store whatever timegm
@@ -52806,6 +52892,7 @@ RUN(testCompareIntDoubleExact);
 RUN(testMultipleOfExactIntDivisor);
 RUN(testUtf8LengthModel);
 RUN(testRegexSplitModel);
+RUN(testDateTimeFmtParseInverse);
 RUN(testDateTimeSentinelGuard);
 RUN(testCppReaderEscapeSelfConsistency);
 RUN(testYamlDotFormFloats);
