@@ -3946,6 +3946,92 @@ TEST(testCustomTagTextTransport) {
 	}
 }
 
+TEST(testProtobufJsonLinesSpecialTypes) {
+	// Axis 62: the three formats the binary/text special-type matrices skipped
+	// (the binary matrix used msgpack/cbor/ubjson/bson/bencode; the text matrices
+	// used the 16 text formats without protobuf). protobuf WIRE carries BINARY and
+	// EXTENSION (bytes wire type); the other five have zero wire bytes so the whole
+	// document is empty and fromProtobuf rejects it. protobuf TEXT degrades BINARY/
+	// EXTENSION to a base64 STRING and DROPS the other five (the documented text-
+	// format special drop). JSON Lines is lossless for all seven (each line uses
+	// core serialize + parse, so the Extended-JSON envelope and native types ride).
+	using TV = asvJSONValue::Type;
+	std::vector<uint8_t> bin = {'a', 0, 'b'};
+	std::vector<uint8_t> ext = {'A', 'B', 'C', 'D'};
+	const std::string oid12 = std::string("\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b", 12);
+	struct Item { const char* name; std::unique_ptr<asvJSONValue> (*mk)(); };
+	Item items[] = {
+	  { "BINARY",     [](){ std::vector<uint8_t> b={'a',0,'b'}; return asvJSONValue::makeBinary(b.data(),b.size()); } },
+	  { "DATETIME",   [](){ return asvJSONValue::makeDateTime(1700000000,123,300); } },
+	  { "TIMESTAMP",  [](){ return asvJSONValue::makeTimestamp(1234567890); } },
+	  { "OBJECTID",   [](){ return asvJSONValue::makeObjectId(std::string("\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b",12)); } },
+	  { "REGEX",      [](){ return asvJSONValue::makeRegex("a|b","i"); } },
+	  { "EXTENSION",  [](){ std::vector<uint8_t> p={'A','B','C','D'}; auto v=asvJSONValue::makeBinary(p.data(),p.size()); if(v){v->type=TV::EXTENSION; v->ext_type=7;} return v; } },
+	  { "CUSTOM_TAG", [](){ auto v=std::make_unique<asvJSONValue>(); v->type=TV::CUSTOM_TAG; v->str_data="mytag"; v->custom_value=asvJSONValue::makeInt(42); return v; } },
+	};
+	auto build = [](const char* key, std::unique_ptr<asvJSONValue> v) {
+	  asvJSON s; s.setRoot(asvJSONValue::makeObject());
+	  s.getRoot()->obj->emplace(std::string(key), std::move(v)); return s; };
+
+	// protobuf WIRE: BINARY/EXTENSION carry, the rest yield an empty wire (rejected).
+	for (auto& it : items) {
+	  asvJSON src = build("k", it.mk());
+	  std::vector<uint8_t> bytes; bool threw = false;
+	  try { bytes = src.toProtobuf(); } catch (...) { threw = true; }
+	  ASSERT(!threw);
+	  asvJSON out; bool ok = out.fromProtobuf(bytes.data(), bytes.size());
+	  auto* n = (ok && out.getRoot()) ? out.getRoot()->get("k") : nullptr;
+	  if (std::string(it.name) == "BINARY")
+	    ASSERT(n && n->type == TV::BINARY && n->bin_data == bin);
+	  else if (std::string(it.name) == "EXTENSION")
+	    ASSERT(n && n->type == TV::EXTENSION && n->ext_type == 7 && n->bin_data == ext);
+	  else
+	    ASSERT(!ok); // all-dropped document -> empty wire -> rejected
+	}
+
+	// protobuf TEXT: BINARY/EXTENSION degrade to a base64 STRING; the rest are
+	// dropped (key absent) but the document itself parses.
+	for (auto& it : items) {
+	  asvJSON src = build("k", it.mk());
+	  std::string text; bool threw = false;
+	  try { text = src.toProtobufText(); } catch (...) { threw = true; }
+	  ASSERT(!threw);
+	  asvJSON out; bool ok = out.fromProtobufText(text);
+	  auto* n = (ok && out.getRoot()) ? out.getRoot()->get("k") : nullptr;
+	  if (std::string(it.name) == "BINARY" || std::string(it.name) == "EXTENSION")
+	    ASSERT(ok && n && n->type == TV::STRING);
+	  else
+	    ASSERT(ok && n == nullptr); // dropped, key absent
+	}
+
+	// JSON LINES: every special type is lossless (ARRAY root, unwrap row 0).
+	for (auto& it : items) {
+	  asvJSON src = build("k", it.mk());
+	  std::string text; bool threw = false;
+	  try { text = src.toJSONLines(); } catch (...) { threw = true; }
+	  ASSERT(!threw);
+	  asvJSON out; bool ok = out.fromJSONLines(text);
+	  ASSERT(ok && out.getRoot());
+	  auto* row = out.getRoot()->get((size_t)0);
+	  auto* n = row ? row->get("k") : nullptr;
+	  const std::string nm = it.name;
+	  if (nm == "BINARY")
+	    ASSERT(n && n->type == TV::BINARY && n->bin_data == bin);
+	  else if (nm == "DATETIME")
+	    ASSERT(n && n->type == TV::DATETIME && n->timestamp == 1700000000 && n->datetime_ms == 123 && n->tz_offset_min == 300);
+	  else if (nm == "TIMESTAMP")
+	    ASSERT(n && n->type == TV::TIMESTAMP && n->num == 1234567890);
+	  else if (nm == "OBJECTID")
+	    ASSERT(n && n->type == TV::OBJECTID && n->str_data == oid12);
+	  else if (nm == "REGEX")
+	    ASSERT(n && n->type == TV::REGEX && n->str_data == std::string("a|b\0i", 5));
+	  else if (nm == "EXTENSION")
+	    ASSERT(n && n->type == TV::EXTENSION && n->ext_type == 7 && n->bin_data == ext);
+	  else if (nm == "CUSTOM_TAG")
+	    ASSERT(n && n->type == TV::CUSTOM_TAG && n->str_data == "mytag" && n->custom_value && n->custom_value->num == 42);
+	}
+}
+
 TEST(testValuesEqualAgreesWithOperatorEqual) {
 	// Two independent equality implementations: operator== (used by diff) and the free
 	// valuesEqual (used by applyPatch "test"). They must AGREE on every parser-
@@ -50343,6 +50429,7 @@ int main() {
 	RUN(testDateTimeTimestampTextTransport);
 	RUN(testSpecialTypeTextTransportMatrix);
 	RUN(testCustomTagTextTransport);
+	RUN(testProtobufJsonLinesSpecialTypes);
 	RUN(testValuesEqualAgreesWithOperatorEqual);
 	RUN(testSaxStreamChunkBoundaryDeterminism);
 	
