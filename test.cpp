@@ -29070,6 +29070,59 @@ TEST(testDateTimeFmtParseInverse) {
   }
 }
 
+TEST(testMakeDateTimeNormalization) {
+  // makeDateTime(ts, ms, tz) splits ms into (timestamp, datetime_ms). The
+  // factory does ts + ms/1000, datetime_ms = ms%1000, and when the remainder
+  // is negative it adds 1000 and decrements the timestamp. The invariants:
+  //   I1 datetime_ms is ALWAYS in [0, 1000)
+  //   I2 the total milliseconds are preserved (timestamp*1000 + datetime_ms
+  //      == ts*1000 + ms), checked without overflow
+  //   I3 the split matches an independent floor-division model
+  //   I4 tz_offset_min is stored verbatim
+  // Axis 49 pinned the factory fields; this pins the normalization MODEL over
+  // a wide corpus (negative ms, ms carry, far-past/future, random).
+  auto check = [](long long ts, int ms, int tz) {
+    auto v = asvJSONValue::makeDateTime((time_t)ts, ms, tz);
+    ASSERT(v != nullptr);
+    long long got_ts = (long long)v->timestamp;
+    int got_ms = v->datetime_ms;
+    // I1
+    ASSERT(got_ms >= 0 && got_ms < 1000);
+    // I2: (ms - got_ms) is a multiple of 1000 AND (ms - got_ms)/1000 == got_ts - ts
+    long long dms = (long long)ms - got_ms;
+    ASSERT(dms % 1000 == 0);
+    ASSERT(dms / 1000 == got_ts - ts);
+    // I3: independent floor-division model
+    long long q = ms / 1000;
+    long long r = ms % 1000;
+    if (r != 0 && ms < 0) q--;          // floor toward -inf
+    r = ms - q * 1000;                   // always in [0,1000)
+    ASSERT(got_ts == ts + q);
+    ASSERT(got_ms == (int)r);
+    // I4
+    ASSERT_EQ(v->tz_offset_min, tz);
+  };
+  const int mss[] = {0, 1, -1, 999, -999, 1000, -1000, 1001, -1001, 1500,
+                     -1500, 999999, -999999, 2147483, -2147483, 1000000,
+                     -1000000, 500, -500, 10, -10};
+  const long long tsv[] = {0, 1, -1, 1700000000LL, -1700000000LL,
+    2147483647LL, -2147483648LL, 999999999999LL, -999999999999LL,
+    4611686018427387LL, -4611686018427387LL};
+  const int tzs[] = {0, 300, -300, 780, -780, 855, -855};
+  for (long long ts : tsv)
+    for (int ms : mss)
+      for (int tz : tzs)
+        check(ts, ms, tz);
+  // Random sweep over a safe band (ts +/- 1e9, ms +/- 2e6, no ts+q overflow).
+  std::mt19937_64 rng(208);
+  for (int it = 0; it < 50000; it++) {
+    long long ts = (long long)(rng() % 2000000000ULL) - 1000000000LL;
+    int ms = (int)(rng() % 4000000U) - 2000000;
+    int tz = (int)(rng() % 1680) - 840;
+    check(ts, ms, tz);
+  }
+}
+
 TEST(testDateTimeSentinelGuard) {
   // Wave 76: timegm's (time_t)-1 FAILURE SENTINEL. tryParseDateTime used to
   // accept every grammatically valid ISO string and store whatever timegm
@@ -52893,6 +52946,7 @@ RUN(testMultipleOfExactIntDivisor);
 RUN(testUtf8LengthModel);
 RUN(testRegexSplitModel);
 RUN(testDateTimeFmtParseInverse);
+RUN(testMakeDateTimeNormalization);
 RUN(testDateTimeSentinelGuard);
 RUN(testCppReaderEscapeSelfConsistency);
 RUN(testYamlDotFormFloats);
