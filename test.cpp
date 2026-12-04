@@ -4097,6 +4097,55 @@ TEST(testSchemaRefResolution) {
 	ASSERT(run(R"J({"":{"type":"integer"},"$ref":"#/"})J", "5", err));
 }
 
+TEST(testSchemaAnnotationKeywords) {
+	// Axis 68: the annotation/metadata keywords SchemaValidator deliberately does
+	// NOT enforce. draft-07 `format` is a pure annotation here (unenforced);
+	// contentMediaType/contentEncoding and the definitions/$schema/$id/$comment/
+	// title/description/default/examples/readOnly/writeOnly metadata are likewise
+	// unasserted; an unknown keyword is ignored (draft-07: unknown keywords are
+	// annotations). None may change a verdict, and none may mask a real shape
+	// error. Pin the non-enforcement so a future "fix" that starts asserting any
+	// of them is noticed.
+	auto run = [](const char* schemaText, const char* instText, std::string& err) {
+	  asvJSON s, v;
+	  if (!s.parse(schemaText) || !v.parse(instText)) { err = "parse"; return false; }
+	  SchemaValidator sv; return sv.validate(v.getRoot(), s.getRoot(), err); };
+	std::string err;
+	// format is a pure annotation: a value violating the format still passes.
+	ASSERT(run(R"J({"format":"date-time"})J", "\"not-a-date\"", err));
+	ASSERT(run(R"J({"format":"email"})J", "\"nope\"", err));
+	ASSERT(run(R"J({"format":"ipv4"})J", "\"999.1.1.1\"", err));
+	ASSERT(run(R"J({"format":"uri"})J", "\"  ::bad\"", err));
+	ASSERT(run(R"J({"format":"regex"})J", "\"[unclosed\"", err));
+	ASSERT(run(R"J({"format":"made-up"})J", "\"x\"", err));
+	// format next to a real type keyword: the type still applies, format does not.
+	ASSERT(run(R"J({"type":"string","format":"date-time"})J", "\"garbage\"", err));
+	ASSERT(!run(R"J({"type":"string","format":"date-time"})J", "42", err));
+	// format on a non-string is vacuous (no crash, no reject).
+	ASSERT(run(R"J({"format":"date-time"})J", "42", err));
+	// contentMediaType / contentEncoding are unasserted.
+	ASSERT(run(R"J({"contentMediaType":"application/json"})J", "\"not json\"", err));
+	ASSERT(run(R"J({"contentEncoding":"base64"})J", "\"!!!not base64\"", err));
+	// metadata keywords never change a verdict.
+	ASSERT(run(R"J({"$schema":"http://json-schema.org/draft-07/schema#","type":"integer"})J", "5", err));
+	ASSERT(!run(R"J({"$schema":"http://json-schema.org/draft-07/schema#","type":"integer"})J", "\"s\"", err));
+	ASSERT(run(R"J({"$id":"http://x/y","type":"integer"})J", "5", err));
+	ASSERT(run(R"J({"definitions":{"a":{"type":"string"}},"type":"integer"})J", "5", err));
+	ASSERT(run(R"J({"$comment":"hi","type":"integer"})J", "5", err));
+	ASSERT(run(R"J({"title":"T","type":"integer"})J", "5", err));
+	ASSERT(run(R"J({"description":"D","type":"integer"})J", "5", err));
+	ASSERT(run(R"J({"default":99,"type":"integer"})J", "5", err));
+	ASSERT(run(R"J({"examples":[1,2],"type":"integer"})J", "5", err));
+	ASSERT(run(R"J({"readOnly":true,"type":"integer"})J", "5", err));
+	ASSERT(run(R"J({"writeOnly":true,"type":"integer"})J", "5", err));
+	// unknown keyword is ignored (draft-07: unknown keywords are annotations).
+	ASSERT(run(R"J({"totallyMadeUp":{"a":1},"type":"integer"})J", "5", err));
+	ASSERT(!run(R"J({"totallyMadeUp":true,"type":"integer"})J", "\"s\"", err));
+	// metadata does not mask a genuine shape error.
+	ASSERT(!run(R"J({"title":"T","type":"notatype"})J", "5", err));
+	ASSERT(err.find("Invalid schema") != std::string::npos);
+}
+
 TEST(testSchemaSpecialTypeValidation) {
 	// Axis 63: special types through SchemaValidator. draft-07 knows 7 JSON types;
 	// asvJSON++ extends the value model with 7 extra types. checkSingleType
@@ -50883,6 +50932,7 @@ int main() {
 	RUN(testCustomTagTextTransport);
 	RUN(testIdentityFlagTransportBinary);
 	RUN(testSchemaRefResolution);
+	RUN(testSchemaAnnotationKeywords);
 	RUN(testSchemaSpecialTypeValidation);
 	RUN(testProtobufJsonLinesSpecialTypes);
 	RUN(testValuesEqualAgreesWithOperatorEqual);
