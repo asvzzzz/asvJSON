@@ -30787,6 +30787,100 @@ TEST(testRonIdentifierPredicateModel) {
   }
 }
 
+TEST(testTronScalarShapePredicateModel) {
+  // The TRON scalar shape/lexeme predicate model (formats/tron.hpp). The lexer's
+  // NUMBER run is loose (it tokenizes "-", "1.", "1e"), so the value path runs the
+  // lexeme through tronNumberLexemeOk: an optional sign, digits, an optional
+  // fraction with at least one digit after the dot, an optional exponent with at
+  // least one digit after the optional sign, and no trailing junk; leading zeros
+  // stay legal (a padded huge literal carries them inside a raw_number STRING).
+  // tronLooksLikeDateTime is the shape test the encoder and decoder gate on (size
+  // >= 20 with '-' at [4] and [7] and 'T' at [10]). And tronEscPipe JSON-escapes a
+  // string for a TRON quoted value while turning any literal '|' into \u007C (so
+  // raw '|' appears only as the outer __REGEX__ separators); the decoder reverses
+  // it with tronUnescape. Each predicate is pinned against an independent model and
+  // the pipe-escape inverse is checked to recover the original text byte-for-byte.
+  auto mNumberLexemeOk = [](const std::string& n){
+    size_t i = 0;
+    if (i < n.size() && (n[i]=='-'||n[i]=='+')) i++;
+    size_t d0 = i;
+    while (i < n.size() && n[i]>='0'&&n[i]<='9') i++;
+    if (i == d0) return false;
+    if (i < n.size() && n[i]=='.') {
+      i++;
+      size_t f0 = i;
+      while (i < n.size() && n[i]>='0'&&n[i]<='9') i++;
+      if (i == f0) return false;
+    }
+    if (i < n.size() && (n[i]=='e'||n[i]=='E')) {
+      i++;
+      if (i < n.size() && (n[i]=='+'||n[i]=='-')) i++;
+      size_t e0 = i;
+      while (i < n.size() && n[i]>='0'&&n[i]<='9') i++;
+      if (i == e0) return false;
+    }
+    return i == n.size();
+  };
+  auto mLooksLikeDT = [](std::string_view s){
+    return s.size() >= 20 && s[4]=='-' && s[7]=='-' && s[10]=='T';
+  };
+  auto escPipeInverse = [](std::string_view s){
+    std::string out;
+    asvJSONInternal::tronEscPipe(out, s);
+    std::string back;
+    try { back = asvJSONInternal::tronUnescape(out); } catch (...) { return false; }
+    return back == s;
+  };
+  auto check = [&](std::string_view sv){
+    std::string s(sv);
+    ASSERT(asvJSONInternal::tronNumberLexemeOk(s) == mNumberLexemeOk(s));
+    ASSERT(asvJSONInternal::tronLooksLikeDateTime(s) == mLooksLikeDT(s));
+    ASSERT(escPipeInverse(s));
+  };
+  const char* fixed[] = {
+    "", "0", "1", "-1", "+1", "42", "-42", "00", "007", "042", "-042", "+0",
+    "1.", "-.", ".5", "+.5", "-.5", "1.5", "-1.5", "0.0", "00.00",
+    "1e", "1e+", "1e-", "1E", "1e5", "1E5", "1e+5", "1e-5", "1.5e10", "-1.5e-10",
+    "1e400", "1e308", "1e309", "9223372036854775808", "-9223372036854775809",
+    "0.428571428571428554", "1_000", "0x10", "0b101", "nan", "inf", "NaN", "Infinity",
+    "-", "+", "--", "++", "+-", "-+", "e", "E", "e5", ".e5", "1..2", "1.2.3",
+    "1e5e5", " 1", "1 ", "1\t", "\n1", "1a", "a1", "0e", "0.0e0",
+    "2020-09-13T07:32:00Z", "2020-09-13", "2020-09-13T07:32:00", "07:32:00",
+    "xxxxxxxxxxxxxxxxxxxx", "xxxxxxxxxxxxxxxxxxxT", "xxx-xx-xxTxxxxxxxxxxx",
+    "-------------------T", "2020-09-13T07:32:00+03:00extra",
+    "a", "|", "a|b", "||", "|a", "a|", "a\\b", "a\"b", "\\", "\n", "\t", "\r", "\b", "\f",
+    "\x01", "\x1f", "\x7f", "ключ", "aé", "a b", "a,b", "a:b", "//", "/*",
+  };
+  for (auto s : fixed) check(std::string_view(s));
+  for (int b = 0; b < 256; b++) {
+    std::string c(1, (char)b);
+    check(c); check("x" + c + "y"); check(c + "x"); check("x" + c);
+  }
+  std::mt19937_64 rng(222);
+  const char* numalpha = "0123456789+-.eE \t\n";
+  const int NN = (int)strlen(numalpha);
+  for (int it = 0; it < 25000; it++) {
+    int len = (int)(rng() % 8);
+    std::string s;
+    for (int j = 0; j < len; j++) s += numalpha[rng() % NN];
+    check(std::string_view(s));
+  }
+  const char* alpha = "abZ_.019-+/:~=#, \t\n\r\"\\|!&*[]{}?<>%$@;`'é\x01\x7f\x80\xc3\xa9";
+  const int AN = (int)strlen(alpha);
+  for (int it = 0; it < 20000; it++) {
+    int len = (int)(rng() % 10);
+    std::string s;
+    for (int j = 0; j < len; j++) s += alpha[rng() % AN];
+    check(std::string_view(s));
+  }
+  for (int it = 0; it < 10000; it++) {
+    int len = (int)(rng() % 8);
+    std::string s;
+    for (int j = 0; j < len; j++) s += (char)(rng() & 0xFF);
+    check(std::string_view(s));
+  }
+}
+
 TEST(testDateTimeSentinelGuard) {
   // Wave 76: timegm's (time_t)-1 FAILURE SENTINEL. tryParseDateTime used to
   // accept every grammatically valid ISO string and store whatever timegm
@@ -54624,6 +54718,7 @@ RUN(testToonScalarQuotingModel);
 RUN(testMarkerSlotDatetimeSuppression);
 RUN(testAdeQuotingPredicateModel);
 RUN(testRonIdentifierPredicateModel);
+RUN(testTronScalarShapePredicateModel);
 RUN(testDateTimeSentinelGuard);
 RUN(testCppReaderEscapeSelfConsistency);
 RUN(testYamlDotFormFloats);
