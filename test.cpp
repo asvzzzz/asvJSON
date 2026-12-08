@@ -30524,6 +30524,153 @@ TEST(testMarkerSlotDatetimeSuppression) {
   }
 }
 
+TEST(testAdeQuotingPredicateModel) {
+  // The ADE quoting / identifier predicate model (formats/ade.hpp). The encoder
+  // writes a STRING bare only when every byte is an "unquoted char" and (in
+  // strict mode) alphanumeric; otherwise it quotes. adeIsUnquotedChar is that
+  // byte class. adeStringNeedsQuote additionally quotes the bool/null/.nan/.inf
+  // keywords (any case), anything adeTryParseNumber accepts, the "---" / "..."
+  // document markers, and a leading "//" or "/*" comment prefix. adeIsIdentStart
+  // / adeIsIdentCont / adeIsTagChar build the identifier and tag-name alphabets;
+  // adeIsSimpleTagName is identifier components joined by ':' or '.' (first char
+  // an identifier start, every component non-empty); adeKeySafe is a bare-safe
+  // object key (an identifier with no '.'). Each is pinned against an independent
+  // model over every byte + a hostile table + random. The number sub-check inside
+  // adeStringNeedsQuote is delegated to the library's adeTryParseNumber (a large
+  // separate grammar); everything else is modelled independently. The end-to-end
+  // invariant is that a STRING value survives toADE()->fromADE() with its text
+  // preserved; the core JSON parser re-types a fully-offset RFC3339 string to
+  // DATETIME at parse time (documented, axis 101), so such inputs are not STRINGs
+  // for ADE to preserve and are skipped.
+  auto mIdentStart = [](char c){ return (c>='a'&&c<='z')||(c>='A'&&c<='Z')||c=='_'; };
+  auto mIdentCont = [&](char c){ return mIdentStart(c)||(c>='0'&&c<='9')||c=='-'; };
+  auto mTagChar = [&](char c){ return mIdentCont(c)||c==':'||c=='.'; };
+  auto mUnquotedChar = [](char c){
+    return (c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||
+           c=='.'||c=='_'||c=='~'||c=='+'||c=='/'||c=='='||c=='-';
+  };
+  auto mBuiltin = [](std::string_view n){
+    return n=="int"||n=="float"||n=="string"||n=="bool"||n=="null"||n=="schema"||
+           n=="base64"||n=="bin"||n=="datetime"||n=="regex"||n=="objectid"||
+           n=="timestamp"||n=="ext"||n=="extension";
+  };
+  auto mSimpleTagName = [&](std::string_view name){
+    if (name.empty()) return false;
+    size_t i = 0;
+    while (true) {
+      if (i >= name.size() || !mIdentStart(name[i])) return false;
+      i++;
+      while (i < name.size() && mIdentCont(name[i])) i++;
+      if (i == name.size()) return true;
+      if (name[i] != ':' && name[i] != '.') return false;
+      i++;
+    }
+  };
+  auto mKeySafe = [&](const std::string& key){
+    if (key.empty() || key.find('.') != std::string::npos) return false;
+    if (!mIdentStart(key[0])) return false;
+    for (char c : key) if (!mIdentCont(c)) return false;
+    return true;
+  };
+  auto mToLower = [](std::string_view s){
+    std::string o; for (char c : s) o += (c>='A'&&c<='Z') ? (char)(c-'A'+'a') : c; return o;
+  };
+  auto mNeedsQuote = [&](std::string_view s, bool strict){
+    if (s.empty()) return true;
+    std::string lower = mToLower(s);
+    if (lower=="true"||lower=="false"||lower=="null"||lower==".nan"||lower=="-.nan"||
+        lower==".inf"||lower=="-.inf"||lower==".infinity"||lower=="-.infinity") return true;
+    if (asvJSONInternal::adeTryParseNumber(std::string(s))) return true;
+    if (s=="---"||s=="...") return true;
+    if (s.size()>=2 && s[0]=='/' && (s[1]=='/'||s[1]=='*')) return true;
+    for (unsigned char c : s) {
+      if (!mUnquotedChar((char)c)) return true;
+      if (strict && !((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9'))) return true;
+    }
+    return false;
+  };
+  auto jsonEsc = [](std::string_view s){
+    std::string o;
+    for (unsigned char c : s) {
+      if (c=='"'||c=='\\'){o+='\\';o+=(char)c;}
+      else if(c=='\n')o+="\\n"; else if(c=='\t')o+="\\t"; else if(c=='\r')o+="\\r";
+      else if(c=='\b')o+="\\b"; else if(c=='\f')o+="\\f";
+      else if(c<0x20){ char b[8]; snprintf(b,sizeof b,"\\u%04x",c); o+=b; }
+      else o+=(char)c;
+    }
+    return o;
+  };
+  auto valRT = [&](const std::string& s, bool strict){
+    if (!isValidUTF8(reinterpret_cast<const uint8_t*>(s.data()), s.size())) return true;
+    if (s.find('\0')!=std::string::npos) return true;
+    if (s.find('\n')!=std::string::npos||s.find('\r')!=std::string::npos) return true;
+    asvJSON src; if (!src.parse("{\"k\":\"" + jsonEsc(s) + "\"}")) return false;
+    asvJSONValue* sm = src.get("k");
+    if (!sm || sm->type != asvJSONValue::STRING) return true;  // core re-typed the input
+    std::string t; try { t = src.toADE(strict); } catch (...) { return false; }
+    asvJSON back; if (!back.fromADE(t, strict)) return false;
+    asvJSONValue* m = back.get("k");
+    if (!m) return false;
+    return m->type==asvJSONValue::STRING && m->getStringView()==s;
+  };
+  auto check = [&](std::string_view sv){
+    std::string s(sv);
+    ASSERT(asvJSONInternal::adeIsBuiltinTagName(s) == mBuiltin(s));
+    ASSERT(asvJSONInternal::adeIsSimpleTagName(s) == mSimpleTagName(s));
+    ASSERT(asvJSONInternal::adeKeySafe(s) == mKeySafe(s));
+    ASSERT(asvJSONInternal::adeStringNeedsQuote(s, false) == mNeedsQuote(s, false));
+    ASSERT(asvJSONInternal::adeStringNeedsQuote(s, true) == mNeedsQuote(s, true));
+    ASSERT(valRT(s, false));
+    ASSERT(valRT(s, true));
+  };
+  // Byte sweep of the four char predicates.
+  for (int i = 0; i < 256; i++) {
+    char c = (char)i;
+    ASSERT(asvJSONInternal::adeIsUnquotedChar(c) == mUnquotedChar(c));
+    ASSERT(asvJSONInternal::adeIsIdentStart(c) == mIdentStart(c));
+    ASSERT(asvJSONInternal::adeIsIdentCont(c) == mIdentCont(c));
+    ASSERT(asvJSONInternal::adeIsTagChar(c) == mTagChar(c));
+  }
+  const char* fixed[] = {
+    "", "a", "abc", "KEY", "key_name", "key-name", "key.name", "a.b.c",
+    " leading", "trailing ", "  ", "a b", "a\tb", "a\nb", "a\rb", "a\x01" "b", "a\x7f" "b",
+    "a,b", "a:b", "a#b", "a[b", "a]b", "a{b", "a}b", "a\"b", "a'b", "a\\b", "a|b", "a!b", "a&b", "a*b",
+    "0","1","-1","+1","42","-42","00","007","042","-042","+5","+.5",".5","-x","+x","-","--",
+    "0x10","0b101","0o17","0xFF_FF","1_000","1__000","1_A","0b1_2",
+    "1.","-.5","+.5","1.e5","1e","1e+","1e-","1.5","-1.5","+1.5","5.","1e4","1E4","1e+4","1e-4",
+    "1.5e10","0.5","-0.5","1e400","1e308","1e309","9223372036854775808","-9223372036854775809",
+    "0.428571428571428554","0.42857142857142855",
+    "true","false","null","TRUE","False","NULL","True","FaLsE","NuLl",
+    ".nan","-.nan",".inf","-.inf",".infinity","-.infinity","NAN","INF","nan","inf",
+    "---","...","--","-","//","/*","/x","/","// c","/* c */","#c","#","~","+","/",
+    "{a: 1}","[1,2","{}","[]","[1,2]","2020-09-13","2020-09-13T07:32:00Z","07:32:00",
+    "ключ","ключ поле","aé","a[3]","a[b]","x,y","x:y","x#y","a  b","x\ty",
+    "int","float","string","bool","schema","base64","bin","datetime","regex","objectid",
+    "timestamp","ext","extension","INT","Regex","ns:tag","ns.sub.tag","a:b:c","a.b.c.d",
+    "_x","_","1a","-a","a-","a_","a1","a-b-c",".","..",":",":x","x:","x.",
+  };
+  for (auto s : fixed) check(std::string_view(s));
+  for (int b = 0; b < 256; b++) {
+    std::string c(1, (char)b);
+    check(c); check("x" + c + "y"); check(c + "x"); check("x" + c);
+  }
+  std::mt19937_64 rng(220);
+  const char* alpha = "abZ_.019-+/:~=#, \t\n\r\"\\|!&*[]{}?<>%$@;`'0xg\x01\x7f\x80\xc3\xa9";
+  const int AN = (int)strlen(alpha);
+  for (int it = 0; it < 30000; it++) {
+    int len = (int)(rng() % 10);
+    std::string s;
+    for (int j = 0; j < len; j++) s += alpha[rng() % AN];
+    check(std::string_view(s));
+  }
+  for (int it = 0; it < 15000; it++) {
+    int len = (int)(rng() % 8);
+    std::string s;
+    for (int j = 0; j < len; j++) s += (char)(rng() & 0xFF);
+    check(std::string_view(s));
+  }
+}
+
 TEST(testDateTimeSentinelGuard) {
   // Wave 76: timegm's (time_t)-1 FAILURE SENTINEL. tryParseDateTime used to
   // accept every grammatically valid ISO string and store whatever timegm
@@ -54359,6 +54506,7 @@ RUN(testIniEscapeUnescapeModel);
 RUN(testJavaPropEscapeUnescapeModel);
 RUN(testToonScalarQuotingModel);
 RUN(testMarkerSlotDatetimeSuppression);
+RUN(testAdeQuotingPredicateModel);
 RUN(testDateTimeSentinelGuard);
 RUN(testCppReaderEscapeSelfConsistency);
 RUN(testYamlDotFormFloats);
