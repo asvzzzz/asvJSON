@@ -30881,6 +30881,66 @@ TEST(testTronScalarShapePredicateModel) {
   }
 }
 
+TEST(testBencodeDictSignatureModel) {
+  // The bencode dictionary-signature predicate (formats/bencode.hpp:405-420).
+  // fromAny() uses bencodeLooksLikeDictionary as a cheap signature to try bencode
+  // on otherwise-binary input (a dictionary whose first key is a byte string, e.g.
+  // .torrent files). It accepts a leading 'd', scans the WHOLE first-key length
+  // (not just one digit - a 10+ byte first key like "d13:announce-list" is common),
+  // rejects a leading zero in the key length ("d01:" is invalid bencode and the
+  // parser rejects it, while a zero-length first key "d0:" stays valid), and then
+  // requires a ':'. Pinning it guards the regression where testing only s[2] == ':'
+  // rejected long-key torrents, letting JavaProp silently claim the document.
+  auto mLooksLikeDict = [](std::string_view s){
+    if (s.empty() || s[0] != 'd') return false;
+    size_t i = 1;
+    while (i < s.size() && s[i] >= '0' && s[i] <= '9') i++;
+    if (i > 2 && s[1] == '0') return false;
+    return i > 1 && i < s.size() && s[i] == ':';
+  };
+  auto check = [&](std::string_view sv){
+    std::string s(sv);
+    ASSERT(asvJSONInternal::bencodeLooksLikeDictionary(s) == mLooksLikeDict(s));
+  };
+  const char* fixed[] = {
+    "", "d", "e", "l", "i", "d:", "d0:", "d00:", "d000:", "d01:", "d1:", "d2:",
+    "d9:", "d10:", "d11:", "d99:", "d100:", "d0:e", "d1:a", "d1:a:e", "d13:announce",
+    "d13:announce-list", "d12:created by", "dx:", "da:", "d-1:", "d+1:", "d :", "d 1:",
+    "de", "dl:", "di:", "d0:0:", "d1:a1:b", "D1:", "D:", "1d:", ":d1:", "dd:", "d01:x",
+    "d00:x", "d000:x", "d10:x", "d010:", "d0010:", "d2:ab", "d10:0123456789",
+    "d1:", "d\n:", "d\t:", "d1:\n", "ключ", "d1:ключ", "d ", "d0 ",
+  };
+  for (auto s : fixed) check(std::string_view(s));
+  for (int b = 0; b < 256; b++) {
+    std::string c(1, (char)b);
+    check(c); check("d" + c); check("d" + c + ":"); check("d0" + c + ":");
+    check(c + "d"); check("d" + c + "x");
+  }
+  std::mt19937_64 rng(223);
+  const char* alpha = "d0123456789:elDi \n\t-+ab";
+  const int AN = (int)strlen(alpha);
+  for (int it = 0; it < 40000; it++) {
+    int len = (int)(rng() % 8);
+    std::string s;
+    for (int j = 0; j < len; j++) s += alpha[rng() % AN];
+    check(std::string_view(s));
+  }
+  const char* alpha2 = "d0123456789:,\x01\x7f\x80\xc3\xa9";
+  const int AN2 = (int)strlen(alpha2);
+  for (int it = 0; it < 20000; it++) {
+    int len = (int)(rng() % 10);
+    std::string s;
+    for (int j = 0; j < len; j++) s += alpha2[rng() % AN2];
+    check(std::string_view(s));
+  }
+  for (int it = 0; it < 10000; it++) {
+    int len = (int)(rng() % 8);
+    std::string s;
+    for (int j = 0; j < len; j++) s += (char)(rng() & 0xFF);
+    check(std::string_view(s));
+  }
+}
+
 TEST(testDateTimeSentinelGuard) {
   // Wave 76: timegm's (time_t)-1 FAILURE SENTINEL. tryParseDateTime used to
   // accept every grammatically valid ISO string and store whatever timegm
@@ -54719,6 +54779,7 @@ RUN(testMarkerSlotDatetimeSuppression);
 RUN(testAdeQuotingPredicateModel);
 RUN(testRonIdentifierPredicateModel);
 RUN(testTronScalarShapePredicateModel);
+RUN(testBencodeDictSignatureModel);
 RUN(testDateTimeSentinelGuard);
 RUN(testCppReaderEscapeSelfConsistency);
 RUN(testYamlDotFormFloats);
