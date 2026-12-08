@@ -30671,6 +30671,122 @@ TEST(testAdeQuotingPredicateModel) {
   }
 }
 
+TEST(testRonIdentifierPredicateModel) {
+  // The RON identifier / field-key / type-name predicate model (formats/ron.hpp).
+  // The encoder writes an object key bare (RON's unquoted identifier form) only
+  // when it passes ronIsValidFieldKey, and wraps a whole object in a named-struct
+  // form only when its keys pass ronIsValidTypeName; otherwise it quotes / uses
+  // the map form. ronIsIdentStart / ronIsIdentCont are the identifier alphabets
+  // (letters, '_', digits for cont, and any byte >= 0x80 so UTF-8 identifiers
+  // work). ronIsValidFieldKey is a non-literal identifier; ronIsValidTypeName is
+  // one or two '::'-joined segments, each a non-literal identifier (the decoder's
+  // segment scanner stops a segment at a RON literal, so A::Some would not decode).
+  // Each is pinned against an independent model over every byte + a hostile table
+  // + random, and the end-to-end invariant is that an object key survives
+  // toRON()->fromRON() (compact and pretty) with its text and value preserved.
+  auto mIdentStart = [](char c){
+    unsigned char u = (unsigned char)c;
+    return (u>='a'&&u<='z')||(u>='A'&&u<='Z')||u=='_'||u>=0x80;
+  };
+  auto mIdentCont = [](char c){
+    unsigned char u = (unsigned char)c;
+    return (u>='a'&&u<='z')||(u>='A'&&u<='Z')||(u>='0'&&u<='9')||u=='_'||u>=0x80;
+  };
+  auto mIsRonLiteral = [](std::string_view s){
+    return s=="true"||s=="false"||s=="None"||s=="Some"||s=="inf"||s=="NaN";
+  };
+  auto mValidFieldKey = [&](const std::string& k){
+    if (k.empty()) return false;
+    if (mIsRonLiteral(k)) return false;
+    if (!mIdentStart(k[0])) return false;
+    for (size_t q = 1; q < k.size(); q++) if (!mIdentCont(k[q])) return false;
+    return true;
+  };
+  auto mValidTypeName = [&](const std::string& k){
+    if (k.empty()) return false;
+    size_t p = 0;
+    for (int seg = 0; seg < 2; ++seg) {
+      if (seg) {
+        if (k.compare(p, 2, "::") != 0) return false;
+        p += 2;
+      }
+      if (p >= k.size() || !mIdentStart(k[p])) return false;
+      size_t start = p; ++p;
+      while (p < k.size() && mIdentCont(k[p])) ++p;
+      std::string seg_text(k.data() + start, p - start);
+      if (mIsRonLiteral(seg_text)) return false;
+      if (p == k.size()) return true;
+      if (seg == 1) return false;
+    }
+    return true;
+  };
+  auto jsonEsc = [](std::string_view s){
+    std::string o;
+    for (unsigned char c : s) {
+      if (c=='"'||c=='\\'){o+='\\';o+=(char)c;}
+      else if(c=='\n')o+="\\n"; else if(c=='\t')o+="\\t"; else if(c=='\r')o+="\\r";
+      else if(c=='\b')o+="\\b"; else if(c=='\f')o+="\\f";
+      else if(c<0x20){ char b[8]; snprintf(b,sizeof b,"\\u%04x",c); o+=b; }
+      else o+=(char)c;
+    }
+    return o;
+  };
+  auto keyRT = [&](const std::string& key, bool pretty){
+    if (!isValidUTF8(reinterpret_cast<const uint8_t*>(key.data()), key.size())) return true;
+    if (key.find('\0')!=std::string::npos) return true;
+    asvJSON src; if (!src.parse("{\""+jsonEsc(key)+"\":7}")) return false;
+    std::string t; try { t = src.toRON(pretty); } catch (...) { return false; }
+    asvJSON back; if (!back.fromRON(t)) return false;
+    asvJSONValue* m = back.get(key);
+    if (!m) return false;
+    return m->type==asvJSONValue::INT && m->num==7;
+  };
+  auto check = [&](std::string_view sv){
+    std::string s(sv);
+    ASSERT(asvJSONInternal::ronIsValidFieldKey(s) == mValidFieldKey(s));
+    ASSERT(asvJSONInternal::ronIsValidTypeName(s) == mValidTypeName(s));
+    ASSERT(keyRT(s, false));
+    ASSERT(keyRT(s, true));
+  };
+  // Byte sweep of the two identifier predicates.
+  for (int i = 0; i < 256; i++) {
+    char c = (char)i;
+    ASSERT(asvJSONInternal::ronIsIdentStart(c) == mIdentStart(c));
+    ASSERT(asvJSONInternal::ronIsIdentCont(c) == mIdentCont(c));
+  }
+  const char* fixed[] = {
+    "", "a", "abc", "KEY", "key_name", "key-name", "key.name", "a.b.c",
+    " leading", "trailing ", "  ", "a b", "a\tb", "a\nb", "a\rb", "a\x01" "b", "a\x7f" "b",
+    "a,b", "a:b", "a::b", "a:::b", "a::::b", "::", "::a", "a::", "A::B", "A::B::C", "a::b::c",
+    "true","false","None","Some","inf","NaN","TRUE","False","NONE","some","INF","nan",
+    "A::true","A::None","true::A","None::B","Some::X","inf::y","NaN::z",
+    "0","1","-1","_","__","_a","a_","1a","a1","-a","a-","a+b","a b","a.b",
+    "ключ","ключ поле","aé","aé б","ÿ","Ā","😀",
+    "Some::Some","None::None","A::A","::A::B","A::::B",
+    "{a: 1}","[1,2","{}","[]","2020-09-13","2020-09-13T07:32:00Z",
+  };
+  for (auto s : fixed) check(std::string_view(s));
+  for (int b = 0; b < 256; b++) {
+    std::string c(1, (char)b);
+    check(c); check("x" + c + "y"); check(c + "x"); check("x" + c);
+  }
+  std::mt19937_64 rng(221);
+  const char* alpha = "abZ_.019-+/:~=#, \t\n\r\"\\|!&*[]{}?<>%$@;`'éÿ\x80\xc3\xa9\x01\x7f";
+  const int AN = (int)strlen(alpha);
+  for (int it = 0; it < 30000; it++) {
+    int len = (int)(rng() % 10);
+    std::string s;
+    for (int j = 0; j < len; j++) s += alpha[rng() % AN];
+    check(std::string_view(s));
+  }
+  for (int it = 0; it < 15000; it++) {
+    int len = (int)(rng() % 8);
+    std::string s;
+    for (int j = 0; j < len; j++) s += (char)(rng() & 0xFF);
+    check(std::string_view(s));
+  }
+}
+
 TEST(testDateTimeSentinelGuard) {
   // Wave 76: timegm's (time_t)-1 FAILURE SENTINEL. tryParseDateTime used to
   // accept every grammatically valid ISO string and store whatever timegm
@@ -54507,6 +54623,7 @@ RUN(testJavaPropEscapeUnescapeModel);
 RUN(testToonScalarQuotingModel);
 RUN(testMarkerSlotDatetimeSuppression);
 RUN(testAdeQuotingPredicateModel);
+RUN(testRonIdentifierPredicateModel);
 RUN(testDateTimeSentinelGuard);
 RUN(testCppReaderEscapeSelfConsistency);
 RUN(testYamlDotFormFloats);
