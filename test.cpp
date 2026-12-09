@@ -31052,6 +31052,103 @@ TEST(testPlistUnescapeModel) {
   }
 }
 
+TEST(testJsonPathIntParserModel) {
+  // The JSONPath integer-parser model (formats/jsonpath.hpp:191-243). Filter
+  // numeric literals go through two parsers with deliberately different contracts.
+  // jpParseIntStrict is the strict I-JSON parse ("0" or (["-"] DIGIT1 *DIGIT)) and
+  // clamps the value to the exact range [-(2^53-1), (2^53)-1]; it REJECTS "-0".
+  // jpParseInt64 follows the RFC 9535 2.3.5.1 number grammar (int / "-0"), so it
+  // ACCEPTS "-0" as integer 0 while "-01"/"01" stay rejected, and enforces only the
+  // int64 range (no I-JSON clamp) so exact int64 comparisons keep their precision.
+  // Both reject leading zeros, a lone sign, and any non-digit. Pinned against
+  // independent models (acceptance AND the parsed int64 value) over a hostile table
+  // (the clamp/int64 boundaries) + random digit strings.
+  auto mStrict = [](const std::string& s, int64_t& out){
+    if (s.empty()) return false;
+    size_t i = 0;
+    if (s[0] == '-') { if (s.size() == 1) return false; i = 1; }
+    if (i == 0 && s[i] == '0') { if (i + 1 != s.size()) return false; out = 0; return true; }
+    if (s[i] < '1' || s[i] > '9') return false;
+    for (size_t k = i; k < s.size(); ++k) if (s[k] < '0' || s[k] > '9') return false;
+    const unsigned long long CLAMP = 9007199254740991ULL; // 2^53-1
+    unsigned long long mag = 0;
+    for (size_t k = i; k < s.size(); ++k) { mag = mag * 10 + (unsigned)(s[k] - '0'); if (mag > CLAMP) return false; }
+    out = (s[0] == '-') ? -(int64_t)mag : (int64_t)mag;
+    return true;
+  };
+  auto mInt64 = [](const std::string& s, int64_t& out){
+    if (s.empty()) return false;
+    size_t i = 0;
+    bool neg = (s[0] == '-');
+    if (neg) { if (s.size() == 1) return false; i = 1; }
+    if (s[i] == '0') { if (i + 1 != s.size()) return false; out = 0; return true; }
+    if (s[i] < '1' || s[i] > '9') return false;
+    for (size_t k = i; k < s.size(); ++k) if (s[k] < '0' || s[k] > '9') return false;
+    unsigned long long limit = neg ? 9223372036854775808ULL : 9223372036854775807ULL;
+    unsigned long long mag = 0;
+    for (size_t k = i; k < s.size(); ++k) {
+      unsigned d = (unsigned)(s[k] - '0');
+      if (mag > (limit - d) / 10) return false; // mag*10+d would exceed limit
+      mag = mag * 10 + d;
+    }
+    out = neg ? -(int64_t)(mag - 1) - 1 : (int64_t)mag;
+    return true;
+  };
+  const char* fixed[] = {
+    "", "0", "-0", "1", "-1", "2", "00", "01", "-01", "007", "-007", "10", "-10",
+    "123", "-123", "9", "09", "-09",
+    "9007199254740991", "-9007199254740991",
+    "9007199254740992", "-9007199254740992",
+    "9007199254740990", "4503599627370497", "4503599627370498",
+    "9223372036854775807", "-9223372036854775808",
+    "9223372036854775806", "-9223372036854775807",
+    "9223372036854775808", "-9223372036854775809",
+    "9999999999999999999", "99999999999999999999", "-99999999999999999999",
+    "10000000000000000", "100000000000000000",
+    "+1", "+0", "-+1", "--1", "1 ", " 1", "1\t", "\n1", "1.0", "-1.0", "1e5", "1E5",
+    "0x10", "0b1", "1_000", "1,000", "1a", "a1", "-a", "1-",
+    ".", "-.", "e", "-e", "1e", "Inf", "NaN", "true", "null",
+    "000000000000000000000", "-0000000000000000000000",
+    "253", "-253", "999", "1000", "92233720368547758070",
+  };
+  auto check = [&](const std::string& s){
+    int64_t lo = 12345, mo = 54321;
+    bool lr = asvJSONInternal::jpParseIntStrict(s, lo);
+    bool mr = mStrict(s, mo);
+    ASSERT(lr == mr);
+    if (lr && mr) ASSERT(lo == mo);
+    lo = 12345; mo = 54321;
+    lr = asvJSONInternal::jpParseInt64(s, lo);
+    mr = mInt64(s, mo);
+    ASSERT(lr == mr);
+    if (lr && mr) ASSERT(lo == mo);
+  };
+  for (auto s : fixed) check(std::string(s));
+  std::mt19937_64 rng(225);
+  const char* dig = "0123456789";
+  for (int it = 0; it < 25000; it++) {
+    bool neg = (rng() % 3 == 0);
+    size_t n = 1 + rng() % 22;
+    std::string s = neg ? "-" : "";
+    for (size_t j = 0; j < n; j++) s += dig[rng() % 10];
+    check(s);
+  }
+  const char* al = "0123456789-+. eE\x01";
+  const int AL = (int)strlen(al);
+  for (int it = 0; it < 15000; it++) {
+    size_t n = 1 + rng() % 10;
+    std::string s;
+    for (size_t j = 0; j < n; j++) s += al[rng() % AL];
+    check(s);
+  }
+  for (int it = 0; it < 8000; it++) {
+    size_t n = 1 + rng() % 6;
+    std::string s;
+    for (size_t j = 0; j < n; j++) s += (char)(rng() % 256);
+    check(s);
+  }
+}
+
 TEST(testDateTimeSentinelGuard) {
   // Wave 76: timegm's (time_t)-1 FAILURE SENTINEL. tryParseDateTime used to
   // accept every grammatically valid ISO string and store whatever timegm
@@ -54892,6 +54989,7 @@ RUN(testRonIdentifierPredicateModel);
 RUN(testTronScalarShapePredicateModel);
 RUN(testBencodeDictSignatureModel);
 RUN(testPlistUnescapeModel);
+RUN(testJsonPathIntParserModel);
 RUN(testDateTimeSentinelGuard);
 RUN(testCppReaderEscapeSelfConsistency);
 RUN(testYamlDotFormFloats);
