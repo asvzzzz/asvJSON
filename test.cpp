@@ -30941,6 +30941,117 @@ TEST(testBencodeDictSignatureModel) {
   }
 }
 
+TEST(testPlistUnescapeModel) {
+  // The plist XML-entity unescape model (formats/plist.hpp:88-138). plistUnescape
+  // decodes the five predefined XML entities (&amp; &lt; &gt; &quot; &apos;) plus
+  // numeric character references (&#NN; decimal and &#xHH; hex). A surrogate code
+  // point is not a valid Unicode scalar value, so it is substituted with U+FFFD
+  // (as ADE does); cp == 0 and cp > 0x10FFFF are rejected (the '&' passes through
+  // literally); an entity whose '&'..';' span exceeds 12 characters is not treated
+  // as an entity; and an unknown entity passes through literally. Pinned against an
+  // independent model (with its own UTF-8 encoder) over every byte + a hostile
+  // table + random.
+  auto mAppendUtf8 = [](std::string& out, unsigned cp){
+    if (cp <= 0x7F) out += (char)cp;
+    else if (cp <= 0x7FF) { out += (char)(0xC0|(cp>>6)); out += (char)(0x80|(cp&0x3F)); }
+    else if (cp <= 0xFFFF) { out += (char)(0xE0|(cp>>12)); out += (char)(0x80|((cp>>6)&0x3F)); out += (char)(0x80|(cp&0x3F)); }
+    else { out += (char)(0xF0|(cp>>18)); out += (char)(0x80|((cp>>12)&0x3F)); out += (char)(0x80|((cp>>6)&0x3F)); out += (char)(0x80|(cp&0x3F)); }
+  };
+  auto mUnescape = [&](std::string_view raw){
+    if (raw.find('&') == std::string_view::npos) return std::string(raw);
+    std::string out;
+    for (size_t i = 0; i < raw.size();) {
+      char c = raw[i];
+      if (c != '&') { out += c; i++; continue; }
+      size_t semi = raw.find(';', i + 1);
+      if (semi == std::string_view::npos || semi - i > 12) { out += c; i++; continue; }
+      std::string_view ent = raw.substr(i + 1, semi - i - 1);
+      bool consumed = true;
+      if (ent == "amp") out += '&';
+      else if (ent == "lt") out += '<';
+      else if (ent == "gt") out += '>';
+      else if (ent == "quot") out += '"';
+      else if (ent == "apos") out += '\'';
+      else if (ent.size() >= 2 && ent[0] == '#') {
+        unsigned cp = 0; bool ok = true;
+        const char* digits = ent.data() + 1; size_t dn = ent.size() - 1;
+        bool hex = (dn >= 1 && (digits[0] == 'x' || digits[0] == 'X'));
+        size_t start = hex ? 1 : 0;
+        if (dn - start == 0) ok = false;
+        for (size_t k = start; ok && k < dn; k++) {
+          char d = digits[k]; unsigned v;
+          if (d >= '0' && d <= '9') v = (unsigned)(d - '0');
+          else if (hex && d >= 'a' && d <= 'f') v = (unsigned)(d - 'a' + 10);
+          else if (hex && d >= 'A' && d <= 'F') v = (unsigned)(d - 'A' + 10);
+          else { ok = false; break; }
+          if (cp > 0x10FFFF) { ok = false; break; }
+          cp = cp * (hex ? 16u : 10u) + v;
+        }
+        if (!ok || cp == 0 || cp > 0x10FFFF) { out += c; i++; continue; }
+        if (cp >= 0xD800 && cp <= 0xDFFF) cp = 0xFFFD;
+        mAppendUtf8(out, cp);
+      } else consumed = false;
+      if (!consumed) { out += c; i++; continue; }
+      i = semi + 1;
+    }
+    return out;
+  };
+  auto check = [&](std::string_view sv){
+    std::string s(sv);
+    ASSERT(asvJSONInternal::plistUnescape(s) == mUnescape(s));
+  };
+  const char* fixed[] = {
+    "", "a", "&", ";", "a&b", "&abc", "abc&", "&;", "&amp", "amp;", "&ampx;",
+    "&amp;", "&lt;", "&gt;", "&quot;", "&apos;", "&AMP;", "&Amp;",
+    "&#65;", "&#x41;", "&#X41;", "&#66;", "&#x62;",
+    "&#0;", "&#x0;", "&#00;", "&#x00;",
+    "&#55357;", "&#xD800;", "&#xDFFF;", "&#xE000;", "&#55356;", "&#55357;&#55356;",
+    "&#1114111;", "&#x10FFFF;", "&#x110000;", "&#1114112;", "&#x10FFFE;",
+    "&#999999999999;", "&#x7FFFFFFF;", "&#x10000000;",
+    "&unknown;", "&foo;", "&#", "&x;", "&#;", "&#x;", "&1;",
+    "a&amp;b", "&amp;&lt;&gt;", "&#65;&#66;&#67;", "&#x41;&#x42;", "&lt;&gt;&amp;&quot;&apos;",
+    "&#x4a;&#75;", "K&#x4c;",
+    "&#0000000000065;", "&#x00000041;",
+    "&aaaaaaaaaaaaa;", "&aaaaaaaaaaaa;", "&aaaaaaaaaaa;",
+    "&#x10FFFFx;", "&#10FFFF;", "&#x;", "&#;",
+    "&\0;", "&amp\0;", "\0&amp;",
+    "&#13;", "&#xD;", "&#10;", "&#9;",
+    "&&", "&;&", ";&", "&a", "a&", "& ", " &",
+    "&#38;", "&#x26;", "&amp;amp;", "&amplt;",
+    "ключ", "&#1056;&#1083;&#1070;", "aé", "&#233;",
+    "&#x1F600;", "&#128512;",
+  };
+  for (auto s : fixed) check(std::string_view(s));
+  for (int b = 0; b < 256; b++) {
+    std::string c(1, (char)b);
+    check(c); check("&" + c + ";"); check("&#" + c + ";"); check("a&" + c + "b");
+    check("&" + c); check(c + ";");
+  }
+  std::mt19937_64 rng(224);
+  const char* alpha = "&;#xXaAfF01234567899Dz<>\"'\\ \tabc";
+  const int AN = (int)strlen(alpha);
+  for (int it = 0; it < 30000; it++) {
+    int len = (int)(rng() % 10);
+    std::string s;
+    for (int j = 0; j < len; j++) s += alpha[rng() % AN];
+    check(std::string_view(s));
+  }
+  const char* alpha2 = "&#;xXaAfF0123456789 \t\n&\x01\x7f\x80\xc3\xa9";
+  const int AN2 = (int)strlen(alpha2);
+  for (int it = 0; it < 20000; it++) {
+    int len = (int)(rng() % 8);
+    std::string s;
+    for (int j = 0; j < len; j++) s += alpha2[rng() % AN2];
+    check(std::string_view(s));
+  }
+  for (int it = 0; it < 10000; it++) {
+    int len = (int)(rng() % 8);
+    std::string s;
+    for (int j = 0; j < len; j++) s += (char)(rng() & 0xFF);
+    check(std::string_view(s));
+  }
+}
+
 TEST(testDateTimeSentinelGuard) {
   // Wave 76: timegm's (time_t)-1 FAILURE SENTINEL. tryParseDateTime used to
   // accept every grammatically valid ISO string and store whatever timegm
@@ -54780,6 +54891,7 @@ RUN(testAdeQuotingPredicateModel);
 RUN(testRonIdentifierPredicateModel);
 RUN(testTronScalarShapePredicateModel);
 RUN(testBencodeDictSignatureModel);
+RUN(testPlistUnescapeModel);
 RUN(testDateTimeSentinelGuard);
 RUN(testCppReaderEscapeSelfConsistency);
 RUN(testYamlDotFormFloats);
