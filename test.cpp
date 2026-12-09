@@ -31149,6 +31149,100 @@ TEST(testJsonPathIntParserModel) {
   }
 }
 
+TEST(testJsonLinesPrefixModel) {
+  // The UTF-8-aware prefix truncation model (formats/jsonlines.hpp:27-66).
+  // jsonlinesPrefix returns up to 30 bytes of a line for an error message, cut at a
+  // CHARACTER boundary: it backs up off a UTF-8 continuation byte at the cut and
+  // drops an incomplete trailing character, so the prefix is always valid UTF-8 (the
+  // old rule backed up to the last ASCII byte and threw away COMPLETE characters, so
+  // a CJK line showed an empty prefix). For VALID UTF-8 input the exact result is the
+  // longest prefix of length <= 30 that ends at a character boundary, which is pinned
+  // against an independent semantic model; for arbitrary bytes only the invariants
+  // (a prefix of the input, at most 30 bytes) are guaranteed, since the function does
+  // not validate the middle of the input.
+  auto isCont = [](char c){ return ((unsigned char)c & 0xC0) == 0x80; };
+  auto modelValidPrefix = [&](std::string_view s){
+    size_t cut = s.size() < 30 ? s.size() : 30;
+    while (cut > 0 && cut < s.size() && isCont(s[cut])) cut--;
+    return std::string(s.substr(0, cut));
+  };
+  auto enc = [](std::string& out, unsigned cp){
+    if (cp <= 0x7F) out += (char)cp;
+    else if (cp <= 0x7FF) { out += (char)(0xC0|(cp>>6)); out += (char)(0x80|(cp&0x3F)); }
+    else if (cp <= 0xFFFF) { out += (char)(0xE0|(cp>>12)); out += (char)(0x80|((cp>>6)&0x3F)); out += (char)(0x80|(cp&0x3F)); }
+    else { out += (char)(0xF0|(cp>>18)); out += (char)(0x80|((cp>>12)&0x3F)); out += (char)(0x80|((cp>>6)&0x3F)); out += (char)(0x80|(cp&0x3F)); }
+  };
+  auto genUtf8 = [&](std::string& out, std::mt19937_64& rng, int maxchars){
+    int n = 1 + (int)(rng() % (unsigned)maxchars);
+    for (int i = 0; i < n; i++) {
+      unsigned cp; int r = (int)(rng() % 4);
+      if (r == 0) cp = 0x20 + (unsigned)(rng() % 0x5F);
+      else if (r == 1) cp = 0x80 + (unsigned)(rng() % 0x780);
+      else if (r == 2) { cp = 0x800 + (unsigned)(rng() % 0xF800); if (cp >= 0xD800 && cp <= 0xDFFF) cp = 0x4E00; }
+      else cp = 0x10000 + (unsigned)(rng() % 0x10FFFF);
+      enc(out, cp);
+    }
+  };
+  auto checkValid = [&](const std::string& s){
+    std::string got = asvJSONInternal::jsonlinesPrefix(s);
+    ASSERT(got == modelValidPrefix(s));
+    ASSERT(got.size() <= 30);
+    ASSERT(s.substr(0, got.size()) == got);
+    ASSERT(isValidUTF8(reinterpret_cast<const uint8_t*>(got.data()), got.size()));
+    if (s.size() <= 30) ASSERT(got == s);
+  };
+  auto checkAny = [&](const std::string& s){
+    std::string got = asvJSONInternal::jsonlinesPrefix(s);
+    ASSERT(got.size() <= 30);
+    ASSERT(s.substr(0, got.size()) == got);
+  };
+  const char* fixed[] = {
+    "", "a", "hi", "hello world", "0123456789",
+    "0123456789012345678901234567890123",
+    "012345678901234567890123456789",
+    "0123456789012345678901234567890",
+    "\xc3\xa9", "\xe4\xbd\xa0", "\xf0\x9f\x98\x80",
+    "a\xc3\xa9", "\xc3\xa9" "a\xc3\xa9",
+    "01234567890123456789012345678\xc3\xa9",
+    "0123456789012345678901234567890\xc3\xa9",
+    "0123456789012345678901234567\xc3\xa9\xc3\xa9",
+    "\xf0\x9f\x98\x80" "01234567890123456789012345678901",
+    "012345678901234567890123456789012345678901234567890123",
+    "\xe4\xbd\xa0\xe5\xa5\xbd\xe4\xb8\x96\xe7\x95\x8c",
+    "key: \xc3\xa9\xc3\xa8\xc3\xaa value",
+  };
+  for (auto s : fixed) {
+    std::string t(s);
+    checkAny(t);
+    if (isValidUTF8(reinterpret_cast<const uint8_t*>(t.data()), t.size())) checkValid(t);
+  }
+  std::mt19937_64 rng(226);
+  std::vector<std::string> valids;
+  for (int it = 0; it < 20000; it++) { std::string s; genUtf8(s, rng, 20); valids.push_back(s); }
+  for (int it = 0; it < 15000; it++) {
+    std::string s;
+    int target = 26 + (int)(rng() % 10);
+    int guard = 0;
+    while ((int)s.size() < target && guard++ < 40) genUtf8(s, rng, 3);
+    valids.push_back(s);
+  }
+  for (auto& s : valids) {
+    if (isValidUTF8(reinterpret_cast<const uint8_t*>(s.data()), s.size())) checkValid(s);
+  }
+  const char* alpha = "a\xc3\xa9\xe4\xbd\xa0\xf0\x9f\x98\x80\x80\x81\xc3\x00\x1b~";
+  const int AL = (int)strlen(alpha);
+  for (int it = 0; it < 20000; it++) {
+    size_t n = rng() % 40; std::string s;
+    for (size_t j = 0; j < n; j++) s += alpha[rng() % AL];
+    checkAny(s);
+  }
+  for (int it = 0; it < 10000; it++) {
+    size_t n = rng() % 35; std::string s;
+    for (size_t j = 0; j < n; j++) s += (char)(rng() % 256);
+    checkAny(s);
+  }
+}
+
 TEST(testDateTimeSentinelGuard) {
   // Wave 76: timegm's (time_t)-1 FAILURE SENTINEL. tryParseDateTime used to
   // accept every grammatically valid ISO string and store whatever timegm
@@ -54990,6 +55084,7 @@ RUN(testTronScalarShapePredicateModel);
 RUN(testBencodeDictSignatureModel);
 RUN(testPlistUnescapeModel);
 RUN(testJsonPathIntParserModel);
+RUN(testJsonLinesPrefixModel);
 RUN(testDateTimeSentinelGuard);
 RUN(testCppReaderEscapeSelfConsistency);
 RUN(testYamlDotFormFloats);
