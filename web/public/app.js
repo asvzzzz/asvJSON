@@ -303,7 +303,21 @@ async function convert() {
     const payloadObj = { from: fromOpt.name, to: toOpt.name, data: data, binary: isBinaryInput, pretty: toOpt.pretty };
     const payload = JSON.stringify(payloadObj);
     const resp = await fetch('/api/convert', { method: 'POST', body: payload });
-    const result = await resp.json();
+    // A reverse proxy in front of the server answers with an HTML error page when it
+    // rejects the upload itself (nginx returns 413 once the body passes its
+    // client_max_body_size, which defaults to 1 MB). resp.json() then threw on '<'
+    // and the user saw "Connection error: Unexpected token <", which hid the real
+    // cause - the document was simply too big to upload. Name it instead.
+    const rawText = await resp.text();
+    let result;
+    try {
+      result = JSON.parse(rawText);
+    } catch (e) {
+      const head = rawText.replace(/\s+/g, ' ').trim().slice(0, 160);
+      throw new Error(`server replied HTTP ${resp.status} ${resp.statusText}, not JSON` +
+                      (head ? `: ${head}` : '') +
+                      (resp.status === 413 ? ' - the document is too large to upload' : ''));
+    }
 
     if (result.success) {
       _lastBinary = !!result.binary;

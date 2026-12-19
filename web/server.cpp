@@ -58,6 +58,8 @@
 #include <iostream>
 #include <fstream>
 #include <cstring>
+#include <cstdlib>
+#include <cerrno>
 #include <sstream>
 #include <atomic>
 #include <ctime>
@@ -91,7 +93,11 @@ static void logRequest(const std::string& clientIp, const std::string& raw, cons
   char suffix[16];
   std::snprintf(suffix, sizeof(suffix), "_%04d.log", n % 10000);
   std::string path = std::string(fname) + suffix;
-  std::ofstream log(path.c_str());
+  // Binary mode: the raw request already carries CRLF line endings, and in text
+  // mode every '\n' in it was translated again, so each log line ended up as
+  // "\r\r\n". That inflated every file (a 900 KB request logged as ~1 MB) and made
+  // the logs awkward to parse after the fact.
+  std::ofstream log(path.c_str(), std::ios::binary);
   if (log) {
     log << "IP: " << clientIp << "\n";
     if (info && !info->fromFmt.empty()) {
@@ -209,15 +215,38 @@ static bool isSafePath(const std::string& path) {
 }
 
 /* ---- Conversion logic (inline from convert.cpp) ---- */
-static std::string doConvert(const std::string& fromFmt, const std::string& toFmt,
-                             const std::string& textData, const std::vector<uint8_t>& binData,
-                             bool binaryInput, bool& outBinary, bool pretty = true)
+// The result is carried as data, not as a JSON string: handleAPI used to parse the
+// finished response back into a DOM just to read the "success" flag, which re-parsed
+// the entire converted document (17 ms and a second megabyte for a 900 KB input).
+struct ConvertResult {
+  bool ok = false;
+  std::string data;
+  bool binary = false;
+  std::string error;
+  std::string toJson() const {
+    if (ok)
+      return "{\"success\":true,\"data\":" + jsonEscape(data) +
+             ",\"binary\":" + (binary ? "true" : "false") + "}";
+    return "{\"success\":false,\"error\":" + jsonEscape(error) + "}";
+  }
+};
+
+static ConvertResult convOk(std::string data, bool binary) {
+  ConvertResult r; r.ok = true; r.data = std::move(data); r.binary = binary; return r;
+}
+static ConvertResult convErr(const std::string& msg) {
+  ConvertResult r; r.ok = false; r.error = msg; return r;
+}
+
+static ConvertResult doConvert(const std::string& fromFmt, const std::string& toFmt,
+                               const std::string& textData, const std::vector<uint8_t>& binData,
+                               bool binaryInput, bool pretty = true)
 {
   try {
     asvJSON j;
 
     if (fromFmt.empty() || fromFmt == "JSON") {
-      if (!j.parse(textData)) return jsonMsg(false, "", false, j.getLastError());
+      if (!j.parse(textData)) return convErr(j.getLastError());
     } else {
       // For binary formats with text input, decode base64
       std::vector<uint8_t> resolvedBin = binData;
@@ -260,11 +289,11 @@ static std::string doConvert(const std::string& fromFmt, const std::string& toFm
       else if (fromFmt == "Protobuf") ok = j.fromProtobuf(resolvedBin.data(), resolvedBin.size());
       else if (fromFmt == "UBJSON") ok = j.fromUBJSON(resolvedBin.data(), resolvedBin.size());
       else if (fromFmt == "CPP" || fromFmt == "CPP_C") ok = j.fromCpp(textData);
-      else return jsonMsg(false, "", false, "Unknown input format: " + fromFmt);
-      if (!ok) return jsonMsg(false, "", false, j.getLastError());
+      else return convErr("Unknown input format: " + fromFmt);
+      if (!ok) return convErr(j.getLastError());
     }
 
-    outBinary = (toFmt == "MessagePack" || toFmt == "BSON" || toFmt == "CBOR" || toFmt == "Protobuf" || toFmt == "UBJSON");
+    bool outBinary = (toFmt == "MessagePack" || toFmt == "BSON" || toFmt == "CBOR" || toFmt == "Protobuf" || toFmt == "UBJSON");
 
     if (outBinary) {
       std::vector<uint8_t> binOut;
@@ -274,7 +303,7 @@ static std::string doConvert(const std::string& fromFmt, const std::string& toFm
       else if (toFmt == "Protobuf") binOut = j.toProtobuf();
       else if (toFmt == "UBJSON") binOut = j.toUBJSON();
 
-      return jsonMsg(true, base64Encode(binOut), true, "");
+      return convOk(base64Encode(binOut), true);
     }
 
     std::string result;
@@ -304,12 +333,12 @@ static std::string doConvert(const std::string& fromFmt, const std::string& toFm
       co.style = CppWriteOptions::Style::C;
       result = j.toCpp(co);
     }
-    else return jsonMsg(false, "", false, "Unknown output format: " + toFmt);
+    else return convErr("Unknown output format: " + toFmt);
 
-    return jsonMsg(true, result, false, "");
+    return convOk(std::move(result), false);
   }
   catch (const std::exception& e) {
-    return jsonMsg(false, "", false, e.what());
+    return convErr(e.what());
   }
 }
 
@@ -391,62 +420,141 @@ private:
   socket_t sock_;
 
   /* ---- Recv all (blocking with timeout, size limit) ---- */
-  std::string recvAll(socket_t fd) {
-    std::string buf;
-    char tmp[4096];
+  struct RecvResult {
+    std::string data;
+    bool tooLarge = false;  // Content-Length (or the stream) exceeded MAX_BODY
+    bool chunked = false;   // Transfer-Encoding: chunked, which we cannot length-check
+  };
+
+  // Case-insensitive ASCII prefix compare (HTTP field names are case-insensitive).
+  static bool iequals(const char* a, const char* b, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+      char ca = a[i], cb = b[i];
+      if (ca >= 'A' && ca <= 'Z') ca = static_cast<char>(ca + 32);
+      if (cb >= 'A' && cb <= 'Z') cb = static_cast<char>(cb + 32);
+      if (ca != cb) return false;
+    }
+    return true;
+  }
+
+  // Value of a header field, looked up line by line inside the header block only.
+  static bool findHeader(const std::string& headers, const char* name, std::string& value) {
+    size_t nlen = std::strlen(name);
+    size_t hp = 0;
+    while (hp < headers.size()) {
+      size_t eol = headers.find("\r\n", hp);
+      if (eol == std::string::npos) eol = headers.size();
+      size_t colon = headers.find(':', hp);
+      if (colon != std::string::npos && colon < eol && colon - hp == nlen &&
+          iequals(headers.data() + hp, name, nlen)) {
+        size_t vs = colon + 1;
+        while (vs < eol && (headers[vs] == ' ' || headers[vs] == '\t')) vs++;
+        value = headers.substr(vs, eol - vs);
+        return true;
+      }
+      hp = eol + 2;
+    }
+    return false;
+  }
+
+  RecvResult recvAll(socket_t fd) {
+    RecvResult out;
+    std::string& buf = out.data;
+    char tmp[16384];
     const size_t MAX_BODY = 16 * 1024 * 1024; // 16 MB
+
+    size_t bodyStart = 0;      // index just past the header block, 0 = headers not seen
+    size_t scanned = 0;        // how far the header-block search has already looked
+    long bodyLen = -1;         // Content-Length, -1 = not known yet
+    bool haveHeaders = false;
+    std::string headersBlk;    // the header block, kept to rebuild a chunked request
+    std::string chunkBody;     // payload decoded from chunk framing
+    size_t chunkPos = 0;       // how much of the raw payload has been consumed
+    bool chunkDone = false;    // the terminating 0-size chunk was seen
 
     while (true) {
       int r = ::recv(fd, tmp, sizeof(tmp), 0);
-      if (r > 0) {
-        buf.append(tmp, r);
-        if (buf.size() > MAX_BODY) return buf; // too large, return what we have
-        if (buf.size() < 4) continue;
+      if (r <= 0) return out;  // peer closed, or the recv timeout/error fired
+      buf.append(tmp, static_cast<size_t>(r));
+      if (buf.size() > MAX_BODY) { out.tooLarge = true; return out; }
 
-        // Check if we have full headers
-        auto hl = buf.find("\r\n\r\n");
+      // Find the end of the header block, searching only the bytes not looked at
+      // yet (minus 3 so a match straddling the chunk edge is still found). The old
+      // code re-ran find("\r\n\r\n") and find("Content-Length:") from byte 0 on
+      // every chunk and re-copied the whole buffer through stoul(buf.substr(...)),
+      // so reading a 1 MB body cost ~60 full passes over it - quadratic, and the
+      // origin of the "large files are slow" impression.
+      if (!haveHeaders) {
+        size_t from = scanned > 3 ? scanned - 3 : 0;
+        size_t hl = buf.find("\r\n\r\n", from);
+        scanned = buf.size();
         if (hl == std::string::npos) continue;
+        haveHeaders = true;
+        bodyStart = hl + 4;
+        chunkPos = bodyStart;   // chunk framing starts at the payload, not at the request line
 
-        // Figure expected body length
-        size_t headerEnd = hl + 4;
-        size_t bodyHave = buf.size() - headerEnd;
-
-        // Try Content-Length (case-insensitive)
-        size_t clPos = std::string::npos;
-        auto clCandidate = buf.find("Content-Length:");
-        if (clCandidate == std::string::npos) clCandidate = buf.find("content-length:");
-        if (clCandidate == std::string::npos) {
-          // Check for Transfer-Encoding: chunked
-          if (buf.find("Transfer-Encoding: chunked") != std::string::npos ||
-              buf.find("transfer-encoding: chunked") != std::string::npos) {
-            // For simplicity, assume end of chunked stream (connection close)
-            // A full implementation would parse chunk sizes
-            return buf;
+        // Looked up in the HEADER BLOCK ONLY. Searching the whole buffer picked up
+        // the first "content-length:" anywhere in the PAYLOAD, so a document that
+        // happens to contain that word (an HTTP dump) set a bogus length and the
+        // real body was cut short.
+        std::string headers = buf.substr(0, hl);
+        headersBlk = headers;
+        std::string cl;
+        if (findHeader(headers, "Content-Length", cl)) {
+          errno = 0;
+          char* end = nullptr;
+          unsigned long v = std::strtoul(cl.c_str(), &end, 10);
+          if (end != cl.c_str() && errno == ERANGE) { out.tooLarge = true; return out; }
+          if (end == cl.c_str()) bodyLen = -1;
+          else if (v > MAX_BODY) { out.tooLarge = true; return out; }
+          else bodyLen = static_cast<long>(v);
+        } else {
+          std::string te;
+          if (findHeader(headers, "Transfer-Encoding", te) &&
+              te.find("chunked") != std::string::npos) {
+            // Chunked framing is decoded below. The old code returned the raw,
+            // still-framed bytes immediately, so every chunked request (curl -T,
+            // fetch() with a stream body) failed with a bogus "Invalid JSON".
+            out.chunked = true;
+            bodyLen = -1;
           }
-          // No body indicator -- assume done
-          return buf;
         }
+      }
 
-        // Parse Content-Length value (skip past "Content-Length:" / "content-length:")
-        size_t colonPos = buf.find(':', clCandidate);
-        if (colonPos == std::string::npos) return buf;
-        clPos = buf.find_first_of("0123456789", colonPos + 1);
-        if (clPos == std::string::npos) return buf; // malformed, return what we have
-
-        size_t bodyLen = 0;
-        try {
-          bodyLen = std::stoul(buf.substr(clPos));
-        } catch (...) {
-          return buf; // invalid Content-Length value
+      if (out.chunked) {
+        // Consume as much "<hex-size>\r\n<payload>\r\n" framing as the buffer holds.
+        while (chunkPos < buf.size()) {
+          size_t eol = buf.find("\r\n", chunkPos);
+          if (eol == std::string::npos) break;                       // size line incomplete
+          std::string sz = buf.substr(chunkPos, eol - chunkPos);
+          size_t semi = sz.find(';');                                // drop chunk extensions
+          if (semi != std::string::npos) sz.erase(semi);
+          errno = 0;
+          char* end = nullptr;
+          unsigned long n = std::strtoul(sz.c_str(), &end, 16);
+          if (end == sz.c_str() || errno == ERANGE) { out.tooLarge = true; return out; }
+          if (n == 0) { chunkDone = true; break; }                   // last chunk
+          if (n > MAX_BODY || chunkBody.size() + n > MAX_BODY) { out.tooLarge = true; return out; }
+          size_t dataStart = eol + 2;
+          if (dataStart + n + 2 > buf.size()) break;                 // payload not complete yet
+          chunkBody.append(buf, dataStart, n);
+          chunkPos = dataStart + n + 2;                              // skip the trailing CRLF
         }
+        if (chunkDone) {
+          out.data = headersBlk + "\r\n\r\n" + chunkBody;
+          return out;
+        }
+        continue;
+      }
 
-        if (bodyLen > MAX_BODY) return buf;
-
-        if (bodyHave >= bodyLen) return buf; // got full body
-      } else if (r == 0) {
-        return buf; // connection closed
-      } else {
-        return buf; // error
+      if (bodyLen >= 0) {
+        size_t bodyHave = buf.size() - bodyStart;
+        if (bodyHave >= static_cast<size_t>(bodyLen)) return out;  // full body
+      }
+      // No Content-Length and not chunked: there is nothing to wait for, so a
+      // bodyless request is complete as soon as its headers are.
+      else if (haveHeaders) {
+        return out;
       }
     }
   }
@@ -468,8 +576,19 @@ private:
          << "\r\n"
          << body;
     std::string respStr = resp.str();
-    auto sent = ::send(fd, respStr.data(), (int)respStr.size(), 0);
-    (void)sent;
+    // send() is NOT required to hand over the whole buffer: on a blocking socket
+    // with SO_SNDTIMEO it returns early with a partial count when the timeout
+    // expires or the receive window closes, which is routine for a megabyte-sized
+    // conversion result on a real (non-loopback) link. Ignoring the return value
+    // silently truncated the response, and the browser then failed to parse it -
+    // the "it just doesn't convert" the users reported. Push until the buffer is
+    // drained; a client that stops reading costs us the socket, not a corrupt body.
+    size_t sent = 0;
+    while (sent < respStr.size()) {
+      int n = ::send(fd, respStr.data() + sent, static_cast<int>(respStr.size() - sent), 0);
+      if (n <= 0) break;               // timed out or the peer is gone
+      sent += static_cast<size_t>(n);
+    }
   }
 
   /* ---- Static file serving ---- */
@@ -505,7 +624,7 @@ private:
   }
 
   /* ---- API handler ---- */
-  void handleAPI(socket_t fd, const std::string& body, const std::string& clientIp, const std::string& raw) {
+  void handleAPI(socket_t fd, std::string_view body, const std::string& clientIp, const std::string& raw) {
     asvJSON req;
     if (!req.parse(body)) {
       LogInfo li;
@@ -531,31 +650,19 @@ private:
     }
 
     auto t0 = std::chrono::steady_clock::now();
-    bool outBinary = false;
-    std::string result = doConvert(fromFmt, toFmt, textData, binData, binaryInput, outBinary, pretty);
+    ConvertResult res = doConvert(fromFmt, toFmt, textData, binData, binaryInput, pretty);
     auto t1 = std::chrono::steady_clock::now();
     double durationMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
-
-    // Check if result indicates error
-    bool success = true;
-    std::string error;
-    {
-      asvJSON check;
-      if (check.parse(result)) {
-        success = check.getBool("success");
-        if (!success) error = check.getString("error");
-      }
-    }
 
     LogInfo li;
     li.fromFmt = fromFmt;
     li.toFmt = toFmt;
     li.durationMs = durationMs;
-    li.success = success;
-    li.error = error;
+    li.success = res.ok;
+    li.error = res.error;
     logRequest(clientIp, raw, &li);
 
-    sendResponse(fd, 200, "OK", "application/json; charset=utf-8", result);
+    sendResponse(fd, 200, "OK", "application/json; charset=utf-8", res.toJson());
   }
 
   /* ---- Request dispatch ---- */
@@ -571,11 +678,21 @@ private:
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 #endif
-    std::string raw = recvAll(fd);
-    if (raw.empty()) return;
+    RecvResult rr = recvAll(fd);
+    if (rr.data.empty()) return;
 
-    // Log all requests
-    logRequest(clientIp, raw);
+    // A body over the limit was cut short by recvAll. Feeding the truncated bytes to
+    // the parser produced a confusing "Invalid JSON" for what is really a size
+    // problem, so say what it is.
+    if (rr.tooLarge) {
+      LogInfo li;
+      li.fromFmt = "?"; li.toFmt = "?"; li.success = false; li.error = "Request body too large";
+      logRequest(clientIp, rr.data, &li);
+      sendResponse(fd, 413, "Payload Too Large", "application/json",
+                   jsonMsg(false, "", false, "Request body too large (limit 16 MB)"));
+      return;
+    }
+    std::string raw = std::move(rr.data);
 
     // Parse request line
     auto firstLine = raw.substr(0, raw.find("\r\n"));
@@ -589,12 +706,12 @@ private:
     auto qpos = path.find('?');
     if (qpos != std::string::npos) path = path.substr(0, qpos);
 
-    // Extract body
+    // Extract body (a view: copying a 900 KB payload here just to hand it to
+    // handleAPI, which only reads it, doubled the peak memory of every request)
     auto hdrEnd = raw.find("\r\n\r\n");
-    std::string body;
-    if (hdrEnd != std::string::npos) {
-      body = raw.substr(hdrEnd + 4);
-    }
+    std::string_view body;
+    if (hdrEnd != std::string::npos)
+      body = std::string_view(raw).substr(hdrEnd + 4);
 
     // CORS preflight
     if (method == "OPTIONS") {
@@ -602,15 +719,23 @@ private:
       return;
     }
 
+    // POST /api/convert logs itself, with the conversion outcome attached; logging
+    // it here as well wrote the whole request to disk a second time (a 900 KB
+    // conversion cost ~1.9 MB of log I/O, synchronously, on the serving thread).
+    if (method == "POST" && path == "/api/convert") {
+      handleAPI(fd, body, clientIp, raw);
+      return;
+    }
+
+    // Log all requests
+    logRequest(clientIp, raw);
+
     if (method == "GET") {
       if (!isSafePath(path)) {
         sendResponse(fd, 403, "Forbidden", "text/html", "<h1>403 Forbidden</h1>");
         return;
       }
       serveFile(fd, path);
-    }
-    else if (method == "POST" && path == "/api/convert") {
-      handleAPI(fd, body, clientIp, raw);
     }
     else {
       sendResponse(fd, 405, "Method Not Allowed", "text/html", "<h1>405 Method Not Allowed</h1>");
