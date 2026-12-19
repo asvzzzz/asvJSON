@@ -81,7 +81,7 @@ int main(int argc, char** argv) {
     if (strcmp(argv[i], "--raw") == 0) { rawMode = true; continue; }
     if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
       std::cout
-        << "asvJSON++ Format Converter v1.26.11\n"
+        << "asvJSON++ Format Converter v1.26.12\n"
            "Usage: '{\"from\":\"YAML\",\"to\":\"JSON\",\"data\":\"key: val\"}' | convert.exe  (PowerShell)\n"
            "       echo {\"from\":\"YAML\",\"to\":\"JSON\",\"data\":\"key: val\"} | convert.exe  (cmd)\n"
            "       convert.exe --raw < input.txt  (raw output, no JSON wrapper)\n"
@@ -110,8 +110,17 @@ int main(int argc, char** argv) {
 
   asvJSON req;
   if (!req.parse(line)) {
-    if (rawMode) { std::cerr << "Error: Invalid request JSON\n"; }
-    else { std::cout << jsonError("Invalid request JSON"); }
+    // Same rule the server's handleAPI follows: a bare "Invalid request JSON" throws
+    // away the only actionable fact. The request carries the document as ONE JSON
+    // string, so an oversized document fails HERE rather than in the conversion, and
+    // "String too long (limit 10485760 bytes) at line 1, column 11534376" reads as
+    // nonsense unless you know the oversized thing is the user's own document.
+    std::string why = req.getLastError();
+    if (why.compare(0, 15, "String too long") == 0)
+      why += " - the pasted document is what is over the limit, not the request";
+    if (why.empty()) why = "Invalid request JSON";
+    if (rawMode) { std::cerr << "Error: " << why << "\n"; }
+    else { std::cout << jsonError(why); }
     return 1;
   }
 
