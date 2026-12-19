@@ -627,11 +627,20 @@ private:
   void handleAPI(socket_t fd, std::string_view body, const std::string& clientIp, const std::string& raw) {
     asvJSON req;
     if (!req.parse(body)) {
+      // "Invalid JSON" threw away the parser's diagnosis, and for a large document
+      // that diagnosis is the whole story: the request wraps the pasted document in
+      // ONE JSON string, so anything over the library's per-value cap fails here with
+      // "String too long" - which reads as nonsense unless you know the oversized
+      // thing is the user's own document. Pass the real message through and name the
+      // limit it hit.
+      std::string why = req.getLastError();
+      if (why.compare(0, 15, "String too long") == 0)
+        why += " - the document exceeds the 10 MiB limit for a single value";
       LogInfo li;
-      li.fromFmt = "?"; li.toFmt = "?"; li.success = false; li.error = "Invalid JSON";
+      li.fromFmt = "?"; li.toFmt = "?"; li.success = false; li.error = why;
       logRequest(clientIp, raw, &li);
-      sendResponse(fd, 400, "Bad Request", "application/json",
-                   jsonMsg(false, "", false, "Invalid JSON"));
+      sendResponse(fd, 400, "Bad Request", "application/json; charset=utf-8",
+                   jsonMsg(false, "", false, why));
       return;
     }
 

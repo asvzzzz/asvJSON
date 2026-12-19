@@ -281,6 +281,18 @@ async function convert() {
     return;
   }
 
+  // Two ceilings sit in front of the converter, both at 10 MiB: the reverse proxy
+  // refuses a larger upload (HTTP 413), and the library refuses any single value
+  // longer than 10 MiB - and the request carries the whole document as ONE JSON
+  // string, so a document of that size cannot be converted however the rest works.
+  // Say it here instead of after the user has waited for a full upload to fail.
+  const MAX_DOC_BYTES = 10 * 1024 * 1024;
+  const docBytes = new Blob([text]).size;
+  if (docBytes > MAX_DOC_BYTES) {
+    setStatus(`Document is too large: ${(docBytes / 1048576).toFixed(1)} MB, the limit is 10 MB`, 'error');
+    return;
+  }
+
   convertBtn.disabled = true;
   convertBtn.textContent = 'Converting...';
   setStatus('Converting...', '');
