@@ -84,6 +84,15 @@ static void sehCall(void (*fn)()) { fn(); }
 	if (!(cond)) throw std::runtime_error(std::string("Assertion failed: " #cond " -- ") + (msg)); \
 } while(0)
 
+// A core-JSON parse error reads "<diagnostic> at line L, column C (byte offset N):
+// found X". The position is what makes a failure findable in a megabyte of text, so
+// the tests check the diagnostic AND that a position really was appended.
+static bool errAt(const asvJSON& j, const char* what) {
+	const std::string& e = j.getLastError();
+	return e.compare(0, std::strlen(what), what) == 0 &&
+	       e.find(" at line ") != std::string::npos;
+}
+
 struct ValueGuard {
 	asvJSONValue* v;
 	explicit ValueGuard(asvJSONValue* val) : v(val) {}
@@ -604,7 +613,7 @@ TEST(testParseLeadingZeroNumber) {
 	// Bare unquoted leading-zero numbers are invalid JSON (regression M1).
 	asvJSON j;
 	ASSERT(!j.parse(std::string_view(R"({"a":007})")));
-	ASSERT_EQ(j.getLastError(), std::string("Invalid number: leading zero not allowed"));
+	ASSERT(errAt(j, "Invalid number: leading zero not allowed"));
 }
 
 TEST(testNegativeDateTime) {
@@ -16419,19 +16428,19 @@ TEST(testJson5SpecMatrixAndEmptyDiags) {
   {
     asvJSON a;
     ASSERT(!a.parse(std::string_view("")));
-    ASSERT_EQ(a.getLastError(), std::string("Empty input"));
+    ASSERT(errAt(a, "Empty input"));
     asvJSON b;
     ASSERT(!b.parse(std::string_view("  \t ")));
-    ASSERT_EQ(b.getLastError(), std::string("Empty input"));
+    ASSERT(errAt(b, "Empty input"));
     asvJSON c;
     ASSERT(!c.parse(std::string_view("// only a comment")));
-    ASSERT_EQ(c.getLastError(), std::string("Empty input"));
+    ASSERT(errAt(c, "Empty input"));
     asvJSON d;
     ASSERT(!d.parse(std::string_view("[1,")));
-    ASSERT_EQ(d.getLastError(), std::string("Unexpected end of input"));
+    ASSERT(errAt(d, "Unexpected end of input"));
     asvJSON e;
     ASSERT(!e.parse(std::string_view("\0x", 2)));
-    ASSERT_EQ(e.getLastError(), std::string("Unexpected byte 0x00"));
+    ASSERT(errAt(e, "Unexpected byte 0x00"));
   }
 }
 
@@ -31240,6 +31249,107 @@ TEST(testJsonLinesPrefixModel) {
     size_t n = rng() % 35; std::string s;
     for (size_t j = 0; j < n; j++) s += (char)(rng() % 256);
     checkAny(s);
+  }
+}
+
+TEST(testParseErrorPosition) {
+  // Every core-JSON parse error carries WHERE it happened:
+  //   "<diagnostic> at line L, column C (byte offset N): found X"
+  // A bare "Trailing chars" is worthless in a 900 KB document - that is exactly how a
+  // real user of the online converter lost an afternoon over a broken 1000-row export
+  // (a full array followed by a stray `,"rows_count":1041}]`, reported as three words
+  // with no place attached). The column counts UTF-8 CHARACTERS, not bytes, so a
+  // reader of Cyrillic text is sent to the right place; the byte offset sits next to
+  // it for tooling.
+  auto lineColOf = [](const std::string& s, size_t off) {
+    size_t line = 1, lineStart = 0;
+    for (size_t i = 0; i < off; i++) if (s[i] == '\n') { line++; lineStart = i + 1; }
+    size_t col = 0;
+    for (size_t i = lineStart; i < off; i++)
+      if ((static_cast<unsigned char>(s[i]) & 0xC0) != 0x80) col++;
+    return std::make_pair(line, col + 1);
+  };
+  // Independent model of the library's character rendering: printable ASCII as
+  // itself, control characters by name, anything else as U+XXXX, EOF as a phrase.
+  auto nameAt = [](const std::string& s, size_t off) {
+    unsigned char b = static_cast<unsigned char>(s[off]);
+    unsigned cp = b;
+    size_t extra = 0;
+    if (b >= 0x80) {
+      if ((b & 0xE0) == 0xC0) { cp = b & 0x1Fu; extra = 1; }
+      else if ((b & 0xF0) == 0xE0) { cp = b & 0x0Fu; extra = 2; }
+      else if ((b & 0xF8) == 0xF0) { cp = b & 0x07u; extra = 3; }
+      else return std::string("found 0x") ;   // not reached by the table below
+      if (off + extra >= s.size()) return std::string("found 0x");
+      for (size_t i = 1; i <= extra; i++) {
+        unsigned char cc = static_cast<unsigned char>(s[off + i]);
+        if ((cc & 0xC0) != 0x80) return std::string("found 0x");
+        cp = (cp << 6) | (cc & 0x3Fu);
+      }
+    }
+    if (cp >= 0x20 && cp <= 0x7E) return std::string("'") + static_cast<char>(cp) + "'";
+    if (cp == 0) return std::string("NUL");
+    if (cp == '\n') return std::string("newline");
+    if (cp == '\r') return std::string("carriage return");
+    if (cp == '\t') return std::string("tab");
+    char buf[24];
+    std::snprintf(buf, sizeof(buf), "U+%04X", cp);
+    return std::string(buf);
+  };
+  struct Case { const char* src; size_t len; const char* want; };
+  const Case cases[] = {
+    { "[1 2]", 5, "Expected ',' or ']' at line 1, column 4 (byte offset 3): found '2'" },
+    { "{\"a\":1 \"b\":2}", 13, "Expected ',' or '}' at line 1, column 8 (byte offset 7): found '\"'" },
+    { "{\"a\":007}", 9, "Invalid number: leading zero not allowed at line 1, column 9 (byte offset 8): found '}'" },
+    { "[1,2,3", 6, "Expected ',' or ']' at line 1, column 7 (byte offset 6): end of input" },
+    { "", 0, "Empty input at line 1, column 1 (byte offset 0): end of input" },
+    { "  \t ", 4, "Empty input at line 1, column 5 (byte offset 4): end of input" },
+    { "{\"a\": \"abc\n", 11, "Control character in string at line 1, column 11 (byte offset 10): found newline" },
+    { "[\xD0\x9F]", 4, "Unexpected byte 0xD0 at line 1, column 2 (byte offset 1): found U+041F" },
+    { "[\"\xD0\x9F\xD0\x9F\xD0\x9F\" x]", 12, "Expected ',' or ']' at line 1, column 8 (byte offset 10): found 'x'" },
+    { "{\n  \"a\": 1,\n  \"b\": 2\n  \"c\": 3\n}", 31, "Expected ',' or '}' at line 4, column 3 (byte offset 23): found '\"'" },
+    { "{\n  \"\xD0\x9F\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82\": 1,\n  x\n}", 28, "Expected string at line 3, column 3 (byte offset 25): found 'x'" },
+    { "@", 1, "Unexpected: @ at line 1, column 1 (byte offset 0): found '@'" },
+    { "[1,,2]", 6, "Unexpected: , at line 1, column 4 (byte offset 3): found ','" },
+  };
+  for (const Case& c : cases) {
+    asvJSON j;
+    ASSERT(!j.parse(std::string_view(c.src, c.len)));
+    ASSERT_MSG(j.getLastError() == c.want, c.src);
+  }
+  // Same table, checked against the model instead of a literal: the offset the
+  // library reports must be a real position in the source, the line/column must be
+  // recomputable from the source, and the named character must be the one actually
+  // sitting there.
+  for (const Case& c : cases) {
+    std::string s(c.src, c.len);
+    asvJSON j;
+    ASSERT(!j.parse(std::string_view(s)));
+    const std::string e = j.getLastError();
+    size_t p = e.find("(byte offset ");
+    ASSERT(p != std::string::npos);
+    size_t off = static_cast<size_t>(std::strtoul(e.c_str() + p + 13, nullptr, 10));
+    ASSERT(off <= s.size());
+    auto lc = lineColOf(s, off);
+    ASSERT(e.find("at line " + std::to_string(lc.first) + ", column " +
+                  std::to_string(lc.second) + " ") != std::string::npos);
+    // EOF is named as such; anything else must name the character sitting there.
+    if (off < s.size()) ASSERT(e.find("found " + nameAt(s, off)) != std::string::npos);
+    else ASSERT(e.find("end of input") != std::string::npos);
+  }
+  // Characters, not bytes: three Cyrillic letters ahead shift the byte offset by 6
+  // but the column by only 3. A byte column would blame the wrong character.
+  {
+    std::string s("[\"\xD0\x9F\xD0\x9F\xD0\x9F\" x]");
+    asvJSON j;
+    ASSERT(!j.parse(std::string_view(s)));
+    ASSERT(j.getLastError().find("column 8 (byte offset 10)") != std::string::npos);
+  }
+  // A successful parse leaves no stale diagnostic behind.
+  {
+    asvJSON j;
+    ASSERT(j.parse(std::string_view("{\"a\":1}")));
+    ASSERT(j.getLastError().empty());
   }
 }
 
@@ -55085,6 +55195,7 @@ RUN(testBencodeDictSignatureModel);
 RUN(testPlistUnescapeModel);
 RUN(testJsonPathIntParserModel);
 RUN(testJsonLinesPrefixModel);
+RUN(testParseErrorPosition);
 RUN(testDateTimeSentinelGuard);
 RUN(testCppReaderEscapeSelfConsistency);
 RUN(testYamlDotFormFloats);

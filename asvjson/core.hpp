@@ -1397,6 +1397,65 @@ private:
 		return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
 	}
 
+	// ---- Error position -------------------------------------------------------
+	// A parse failure that only says "Trailing chars" is worthless in a 900 KB
+	// document: the user has no way to find the offending byte. Every core-JSON
+	// parse error is therefore decorated with WHERE it happened - 1-based line,
+	// 1-based column counted in UTF-8 CHARACTERS (a byte column points a reader of
+	// Cyrillic text at the wrong place), the 0-based byte offset, and the
+	// character that was found. Both scans run only on the error path, so a
+	// linear pass over the buffer costs nothing on the happy path.
+
+	// The UTF-8 character at `off` rendered for a message: printable ASCII as the
+	// single character itself, control characters by name, anything else as its
+	// U+XXXX code point. A raw non-ASCII byte is not valid UTF-8 on its own, so
+	// splicing one in would corrupt the message.
+	std::string charNameAt(size_t off) const {
+		unsigned char b = static_cast<unsigned char>(json[off]);
+		unsigned cp;
+		size_t extra;
+		if (b < 0x80) { cp = b; extra = 0; }
+		else if ((b & 0xE0) == 0xC0) { cp = b & 0x1Fu; extra = 1; }
+		else if ((b & 0xF0) == 0xE0) { cp = b & 0x0Fu; extra = 2; }
+		else if ((b & 0xF8) == 0xF0) { cp = b & 0x07u; extra = 3; }
+		else return utf8SafeByteName(static_cast<char>(b)); // stray continuation byte
+		if (extra > 0 && off + extra >= json.size()) return utf8SafeByteName(static_cast<char>(b));
+		for (size_t i = 1; i <= extra; i++) {
+			unsigned char cc = static_cast<unsigned char>(json[off + i]);
+			if ((cc & 0xC0) != 0x80) return utf8SafeByteName(static_cast<char>(b));
+			cp = (cp << 6) | (cc & 0x3Fu);
+		}
+		if (cp >= 0x20 && cp <= 0x7E) return std::string(1, static_cast<char>(cp));
+		if (cp == 0) return "NUL";
+		if (cp == '\n') return "newline";
+		if (cp == '\r') return "carriage return";
+		if (cp == '\t') return "tab";
+		char buf[16];
+		std::snprintf(buf, sizeof(buf), "U+%04X", cp);
+		return std::string(buf);
+	}
+
+	// " at line L, column C (byte offset N): found X" for the current `pos`.
+	std::string errorPositionSuffix() const {
+		size_t off = pos < json.size() ? pos : json.size();
+		size_t line = 1, lineStart = 0;
+		for (size_t i = 0; i < off; i++)
+			if (json[i] == '\n') { line++; lineStart = i + 1; }
+		size_t col = 0;
+		for (size_t i = lineStart; i < off; i++)
+			if ((static_cast<unsigned char>(json[i]) & 0xC0) != 0x80) col++;
+		std::string s = " at line " + std::to_string(line) +
+		                ", column " + std::to_string(col + 1) +
+		                " (byte offset " + std::to_string(off) + ")";
+		if (off < json.size()) {
+			std::string nm = charNameAt(off);
+			s += ": found " + (nm.size() == 1 ? "'" + nm + "'" : nm);
+		} else {
+			s += ": end of input";
+		}
+		return s;
+	}
+
 	std::string_view parseStringRaw() {
 		if (cur() != '"') throw asvJSONError("Expected string");
 		size_t start = ++pos;
@@ -1952,11 +2011,17 @@ public:
 			inCustomTagPayload = false;
 			root = parseValue();
 			skip();
-			if (pos != json.size()) { root = nullptr; lastError = "Trailing chars"; return false; }
+			if (pos != json.size()) { root = nullptr; lastError = "Trailing chars" + errorPositionSuffix(); return false; }
 			formatType = FormatType::JSON;
 			return root != nullptr;
 		} catch (const asvJSONError& e) {
-			lastError = e.what();
+			// Decorate with the position: the throw sites all know WHAT was wrong
+			// but not WHERE, and `pos` is exactly the offending byte when they fire.
+			// The suffix allocates, so it gets its own fence: a bad_alloc here must
+			// not replace the real diagnostic or escape the bool + lastError API.
+			std::string msg = e.what();
+			try { msg += errorPositionSuffix(); } catch (...) {}
+			lastError = msg;
 			root = nullptr; dirty_ = false;
 			return false;
 		} catch (const std::exception& e) {
