@@ -31397,6 +31397,161 @@ TEST(testLimitErrorsNameTheirNumber) {
   }
 }
 
+TEST(testDotenvEscapeUnescapeModel) {
+  // dotenv value escaping, pinned as a MODEL rather than a few examples. The
+  // encoder and decoder are a claimed inverse pair, so the properties worth
+  // holding are: the encoder matches the documented table, the pair really is
+  // an inverse, the decoder matches an independent reading of that table on
+  // ARBITRARY text (not only text the encoder produced), and the encoder never
+  // leaves a control byte or a quote raw - a raw one truncates the line in an
+  // external reader, which is the whole reason \xHH exists here.
+  auto modelEscape = [](const std::string& s) {
+    static const char hexdig[] = "0123456789ABCDEF";
+    std::string o;
+    for (unsigned char c : s) {
+      switch (c) {
+        case '\n': o += "\\n"; continue;
+        case '\r': o += "\\r"; continue;
+        case '\t': o += "\\t"; continue;
+        case '\0': o += "\\0"; continue;
+        case '\a': o += "\\a"; continue;
+        case '\b': o += "\\b"; continue;
+        case '\f': o += "\\f"; continue;
+        case '\v': o += "\\v"; continue;
+        case '\\': o += "\\\\"; continue;
+        case '"':  o += "\\\""; continue;
+        default: break;
+      }
+      if (c < 0x20 || c == 0x7f) {
+        o += '\\'; o += 'x';
+        o += hexdig[c >> 4]; o += hexdig[c & 0x0F];
+      } else {
+        o += (char)c;
+      }
+    }
+    return o;
+  };
+  auto hexv = [](char c) -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+  };
+  // \xHH needs TWO hex digits; without them the sequence is not a hex escape at
+  // all and stays verbatim. Short forms follow; an unknown escape keeps both
+  // characters. A trailing lone backslash is literal.
+  auto modelUnescape = [&](std::string_view s) {
+    std::string o;
+    size_t i = 0;
+    while (i < s.size()) {
+      if (s[i] == '\\' && i + 1 < s.size()) {
+        if (s[i + 1] == 'x' && i + 4 <= s.size() &&
+            hexv(s[i + 2]) >= 0 && hexv(s[i + 3]) >= 0) {
+          o += (char)((hexv(s[i + 2]) << 4) | hexv(s[i + 3]));
+          i += 4;
+          continue;
+        }
+        char e = s[i + 1];
+        bool known = true;
+        char one = 0;
+        switch (e) {
+          case 'n':  one = '\n'; break;
+          case 'r':  one = '\r'; break;
+          case 't':  one = '\t'; break;
+          case '0':  one = '\0'; break;
+          case 'a':  one = '\a'; break;
+          case 'b':  one = '\b'; break;
+          case 'f':  one = '\f'; break;
+          case 'v':  one = '\v'; break;
+          case '\\': one = '\\'; break;
+          case '"':  one = '"';  break;
+          case '\'': one = '\''; break;   // input-compat alias, never emitted
+          default:   known = false; break;
+        }
+        if (known) o += one;
+        else { o += '\\'; o += e; }
+        i += 2;
+        continue;
+      }
+      o += s[i];
+      i++;
+    }
+    return o;
+  };
+  // A reader's view of the encoder's output: a backslash always pairs with the
+  // byte after it, so that byte is never a bare delimiter.
+  auto safeOutput = [](const std::string& e) {
+    for (size_t i = 0; i < e.size(); i++) {
+      unsigned char c = (unsigned char)e[i];
+      if (c == '\\') { i++; continue; }
+      if (c < 0x20 || c == 0x7f) return false;
+      if (c == '"') return false;
+    }
+    return true;
+  };
+
+  // Every single byte: table, inverse, and no raw control byte in the output.
+  for (int c = 0; c < 256; c++) {
+    std::string s(1, (char)c);
+    std::string e = dotenvEscape(s);
+    ASSERT_MSG(e == modelEscape(s), s.c_str());
+    ASSERT_MSG(dotenvUnescape(e) == s, s.c_str());
+    ASSERT(safeOutput(e));
+    ASSERT(dotenvEscape(dotenvUnescape(e)) == e);
+  }
+  // The decoder against the model on text the ENCODER never produces, where the
+  // hex-escape boundary actually lives.
+  {
+    const char alpha[] = { '\\', 'x', '4', '1', 'G', '"', 'a' };
+    const int K = 7;
+    std::vector<std::string> level{ std::string() };
+    for (int len = 1; len <= 4; len++) {
+      std::vector<std::string> next;
+      for (const std::string& p : level)
+        for (int k = 0; k < K; k++) next.push_back(p + std::string(1, alpha[k]));
+      for (const std::string& s : next) {
+        ASSERT_MSG(dotenvUnescape(s) == modelUnescape(s), s.c_str());
+        std::string e = dotenvEscape(s);
+        ASSERT_MSG(dotenvUnescape(e) == s, s.c_str());
+        ASSERT_MSG(dotenvEscape(dotenvUnescape(e)) == e, s.c_str());
+      }
+      level.swap(next);
+    }
+  }
+  // Named boundary cases, spelled out: \xHH at the very end still decodes, an
+  // incomplete or non-hex sequence is never half-consumed.
+  ASSERT_EQ(dotenvUnescape(std::string_view("\\x41")), std::string("A"));
+  ASSERT_EQ(dotenvUnescape(std::string_view("a\\x41")), std::string("aA"));
+  ASSERT_EQ(dotenvUnescape(std::string_view("\\x41b")), std::string("Ab"));
+  ASSERT_EQ(dotenvUnescape(std::string_view("\\x00")), std::string("\0", 1));
+  ASSERT_EQ(dotenvUnescape(std::string_view("\\x7f")), std::string("\x7f", 1));
+  ASSERT_EQ(dotenvUnescape(std::string_view("\\x4")),  std::string("\\x4"));
+  ASSERT_EQ(dotenvUnescape(std::string_view("\\x")),   std::string("\\x"));
+  ASSERT_EQ(dotenvUnescape(std::string_view("\\xGG")), std::string("\\xGG"));
+  ASSERT_EQ(dotenvUnescape(std::string_view("\\x4Z")), std::string("\\x4Z"));
+  ASSERT_EQ(dotenvUnescape(std::string_view("\\q")),   std::string("\\q"));
+  ASSERT_EQ(dotenvUnescape(std::string_view("\\")),    std::string("\\"));
+  // The whole pipeline: a value that survives toDotenv -> fromDotenv unchanged.
+  {
+    const char* vals[] = { "plain", "with space", "a=b", "#hash", "quote\"inside",
+                           "back\\slash", "tab\there", "nl\nline", "cr\rback",
+                           "nul\0zero", "del\x7f", "esc\x1bseq", "$dollar", "x\x41" } ;
+    for (const char* v : vals) {
+      std::string value(v);
+      asvJSON doc;
+      auto root = asvJSONValue::makeObject();
+      root->obj->insert_or_assign(std::string("k"), asvJSONValue::makeString(std::string(value)));
+      doc.setRoot(std::move(root));
+      std::string text = doc.toDotenv();
+      asvJSON back;
+      ASSERT_MSG(back.fromDotenv(std::string_view(text)), text.c_str());
+      const asvJSONValue* got = back.getRoot() ? back.getRoot()->get("k") : nullptr;
+      ASSERT_MSG(got != nullptr, text.c_str());
+      ASSERT_MSG(got->str_data == value, got->str_data.c_str());
+    }
+  }
+}
+
 TEST(testDateTimeSentinelGuard) {
   // Wave 76: timegm's (time_t)-1 FAILURE SENTINEL. tryParseDateTime used to
   // accept every grammatically valid ISO string and store whatever timegm
@@ -55241,6 +55396,7 @@ RUN(testJsonPathIntParserModel);
 RUN(testJsonLinesPrefixModel);
 RUN(testParseErrorPosition);
 RUN(testLimitErrorsNameTheirNumber);
+RUN(testDotenvEscapeUnescapeModel);
 RUN(testDateTimeSentinelGuard);
 RUN(testCppReaderEscapeSelfConsistency);
 RUN(testYamlDotFormFloats);
