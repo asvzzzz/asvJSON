@@ -31353,6 +31353,50 @@ TEST(testParseErrorPosition) {
   }
 }
 
+TEST(testLimitErrorsNameTheirNumber) {
+  // A refusal that does not say what was refused is a dead end for the reader.
+  // The three size ceilings of the core parser used to answer "String too long",
+  // "Array too large", "Object too large" - none of which tells you how much you
+  // may send. Each now names its cap, and the position suffix still follows.
+  // (Parentheses, not a colon: the position is appended after the diagnostic, and
+  // "limit is 10485760 bytes at line 1" reads as if bytes were on the line.)
+  {
+    std::string s = "[\"" + std::string(asvJSONValue::MAX_STRING_LEN + 1, 'x') + "\"]";
+    asvJSON j;
+    ASSERT(!j.parse(std::string_view(s)));
+    ASSERT_MSG(j.getLastError().find("String too long (limit 10485760 bytes) at line ") != std::string::npos,
+               j.getLastError().c_str());
+  }
+  {
+    std::string s = "[";
+    for (size_t i = 0; i < asvJSONValue::MAX_ARRAY_SIZE + 1; i++) { if (i) s += ","; s += "1"; }
+    s += "]";
+    asvJSON j;
+    ASSERT(!j.parse(std::string_view(s)));
+    ASSERT_MSG(j.getLastError().find("Array too large (limit 1000000 elements) at line ") != std::string::npos,
+               j.getLastError().c_str());
+  }
+  {
+    std::string s = "{";
+    for (size_t i = 0; i < asvJSONValue::MAX_OBJECT_SIZE + 1; i++) {
+      if (i) s += ",";
+      s += "\"k" + std::to_string(i) + "\":1";
+    }
+    s += "}";
+    asvJSON j;
+    ASSERT(!j.parse(std::string_view(s)));
+    ASSERT_MSG(j.getLastError().find("Object too large (limit 1000000 members) at line ") != std::string::npos,
+               j.getLastError().c_str());
+  }
+  // The numbers quoted must be the real constants, not literals that drift.
+  {
+    asvJSON j;
+    std::string s = "[\"" + std::string(asvJSONValue::MAX_STRING_LEN + 1, 'x') + "\"]";
+    ASSERT(!j.parse(std::string_view(s)));
+    ASSERT(j.getLastError().find(std::to_string(asvJSONValue::MAX_STRING_LEN)) != std::string::npos);
+  }
+}
+
 TEST(testDateTimeSentinelGuard) {
   // Wave 76: timegm's (time_t)-1 FAILURE SENTINEL. tryParseDateTime used to
   // accept every grammatically valid ISO string and store whatever timegm
@@ -55196,6 +55240,7 @@ RUN(testPlistUnescapeModel);
 RUN(testJsonPathIntParserModel);
 RUN(testJsonLinesPrefixModel);
 RUN(testParseErrorPosition);
+RUN(testLimitErrorsNameTheirNumber);
 RUN(testDateTimeSentinelGuard);
 RUN(testCppReaderEscapeSelfConsistency);
 RUN(testYamlDotFormFloats);

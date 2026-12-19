@@ -635,7 +635,7 @@ private:
       // limit it hit.
       std::string why = req.getLastError();
       if (why.compare(0, 15, "String too long") == 0)
-        why += " - the document exceeds the 10 MiB limit for a single value";
+        why += " - the pasted document is what is over the limit, not the request";
       LogInfo li;
       li.fromFmt = "?"; li.toFmt = "?"; li.success = false; li.error = why;
       logRequest(clientIp, raw, &li);

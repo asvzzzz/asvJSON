@@ -1473,7 +1473,7 @@ private:
 		}
 		if (pos >= json.size() || json[pos] != '"') throw asvJSONError("Unclosed string");
 		size_t len = pos - start;
-		if (!asvJSONValue::checkStringLen(len)) throw asvJSONError("String too long");
+		if (!asvJSONValue::checkStringLen(len)) throw asvJSONError(std::string("String too long (limit ") + std::to_string(asvJSONValue::MAX_STRING_LEN) + " bytes)");
 		next();
 		return json.substr(start, len);
 	}
@@ -1597,7 +1597,7 @@ private:
 			while (true) {
 				skip();
 				if (cur() == '}') { next(); break; }
-				if (!asvJSONValue::checkObjectSize(objSize + 1)) { --parseDepth; throw asvJSONError("Object too large"); }
+				if (!asvJSONValue::checkObjectSize(objSize + 1)) { --parseDepth; throw asvJSONError(std::string("Object too large (limit ") + std::to_string(asvJSONValue::MAX_OBJECT_SIZE) + " members)"); }
 				std::string key = parseStringKey();
 				skip();
 				if (cur() != ':') throw asvJSONError("Expected ':'");
@@ -1786,7 +1786,7 @@ private:
 		while (true) {
 			skip();
 			if (cur() == ']') { next(); break; }
-			if (!asvJSONValue::checkArraySize(arr->arr->size() + 1)) { --parseDepth; throw asvJSONError("Array too large"); }
+			if (!asvJSONValue::checkArraySize(arr->arr->size() + 1)) { --parseDepth; throw asvJSONError(std::string("Array too large (limit ") + std::to_string(asvJSONValue::MAX_ARRAY_SIZE) + " elements)"); }
 			auto val = parseValue();
 			if (!val) { --parseDepth; throw asvJSONError("Failed to parse array element"); }
 			arr->arr->push_back(std::move(val));
