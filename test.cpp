@@ -31552,6 +31552,194 @@ TEST(testDotenvEscapeUnescapeModel) {
   }
 }
 
+TEST(testBencodePrimitiveModels) {
+  // The two bencode lexemes and the fromAny() signature, pinned against models
+  // written from the format's rules rather than from the code. The range check
+  // is done by hand on purpose: calling strtoll here would agree with the
+  // parser for the wrong reason and could not catch a range bug.
+  struct Res { bool ok; int64_t v; size_t consumed; };
+  auto modelInt = [](std::string_view s) -> Res {
+    Res r{false, 0, 0};
+    size_t i = 0;
+    if (i >= s.size() || s[i] != 'i') return r;
+    i++;
+    bool neg = false;
+    if (i < s.size() && s[i] == '-') { neg = true; i++; }
+    size_t d = i;
+    while (i < s.size() && s[i] >= '0' && s[i] <= '9') i++;
+    size_t nd = i - d;
+    if (nd == 0) return r;              // "i e" has no digits at all
+    if (nd > 19) return r;              // int64 needs at most 19 digits
+    if (s[d] == '0' && nd > 1) return r;
+    if (neg && s[d] == '0') return r;   // "-0" is not canonical
+    if (i >= s.size() || s[i] != 'e') return r;
+    unsigned long long mag = 0;
+    for (size_t k = d; k < d + nd; k++) mag = mag * 10 + (unsigned)(s[k] - '0');
+    if (neg) {
+      if (mag > 9223372036854775807ULL + 1ULL) return r;   // -(2^63) is the floor
+      r.v = (int64_t)(0ULL - mag);
+    } else {
+      if (mag > 9223372036854775807ULL) return r;
+      r.v = (int64_t)mag;
+    }
+    r.ok = true;
+    r.consumed = i + 1;                 // exactly past the terminating 'e'
+    return r;
+  };
+  struct SRes { bool ok; std::string bytes; size_t consumed; };
+  auto modelStr = [](std::string_view s) -> SRes {
+    SRes r{false, std::string(), 0};
+    size_t i = 0, d = i;
+    while (i < s.size() && s[i] >= '0' && s[i] <= '9') i++;
+    size_t nd = i - d;
+    if (nd == 0) return r;
+    if (s[d] == '0' && nd > 1) return r;
+    unsigned long long len = 0;
+    for (size_t k = d; k < d + nd; k++) {
+      len = len * 10 + (unsigned)(s[k] - '0');
+      if (len > (unsigned long long)asvJSONValue::MAX_STRING_LEN) return r;
+    }
+    if (i >= s.size() || s[i] != ':') return r;
+    i++;
+    if (len > (unsigned long long)(s.size() - i)) return r;
+    r.ok = true;
+    r.bytes = std::string(s.substr(i, (size_t)len));
+    r.consumed = i + (size_t)len;
+    return r;
+  };
+  // The signature fromAny() uses: 'd' then a key length the PARSER would accept
+  // then ':'. "d0:" (empty first key) is a dictionary; "d01:" is not, because
+  // the parser rejects a leading zero.
+  auto modelSig = [](std::string_view s) {
+    if (s.empty() || s[0] != 'd') return false;
+    size_t i = 1;
+    while (i < s.size() && s[i] >= '0' && s[i] <= '9') i++;
+    size_t nd = i - 1;
+    if (nd == 0) return false;
+    if (s[1] == '0' && nd > 1) return false;
+    return i < s.size() && s[i] == ':';
+  };
+
+  // Integers: signs, lengths 1..21, the int64 boundaries, and every terminator
+  // that could hide an off-by-one in where the lexeme ends.
+  {
+    const char* fixed[] = { "0", "1", "9", "-0", "-1", "00", "01", "10", "-00",
+      "9223372036854775807", "9223372036854775808", "-9223372036854775808",
+      "-9223372036854775809", "9999999999999999999", "-9999999999999999999",
+      "10000000000000000000", "18446744073709551615", "922337203685477580" };
+    std::vector<std::string> nums;
+    for (const char* n : fixed) nums.push_back(n);
+    for (int len = 1; len <= 21; len++) {
+      nums.push_back(std::string(len, '9'));
+      nums.push_back("-" + std::string(len, '9'));
+      nums.push_back("1" + std::string(len - 1, '0'));
+      nums.push_back("-1" + std::string(len - 1, '0'));
+      nums.push_back(std::string(len, '0'));
+    }
+    const char* terms[] = { "e", "", "x", "ee", "e1" };
+    for (const std::string& n : nums) {
+      for (const char* t : terms) {
+        std::string in = "i" + n + t;
+        Res m = modelInt(in);
+        bool threw = false; int64_t got = 0; size_t endPos = 0;
+        try { size_t pos = 0; got = bencodeParseInt(in, pos); endPos = pos; }
+        catch (const asvJSONError&) { threw = true; }
+        ASSERT_MSG((!threw) == m.ok, in.c_str());
+        if (m.ok) {
+          ASSERT_MSG(got == m.v, in.c_str());
+          // A primitive need not swallow trailing content (the caller checks for
+          // it) but it must stop exactly past the 'e'.
+          ASSERT_MSG(endPos == m.consumed, in.c_str());
+        }
+      }
+    }
+    // INT64_MIN is the one value whose magnitude does not fit int64 positively.
+    {
+      size_t pos = 0;
+      ASSERT_EQ(bencodeParseInt(std::string_view("i-9223372036854775808e"), pos), INT64_MIN);
+      ASSERT_EQ(pos, (size_t)22);
+    }
+  }
+  // Byte strings: leading zeros, the MAX_STRING_LEN edge, truncation.
+  {
+    const char* fixed[] = { "0", "1", "9", "00", "01", "10", "0000000000",
+      "10485760", "10485761", "99999999999999999999", "4294967296" };
+    std::vector<std::string> lens;
+    for (const char* n : fixed) lens.push_back(n);
+    for (int len = 1; len <= 22; len++) {
+      lens.push_back(std::string(len, '9'));
+      lens.push_back(std::string(len, '0'));
+      lens.push_back("1" + std::string(len - 1, '0'));
+    }
+    for (const std::string& n : lens) {
+      for (size_t pay = 0; pay <= 5; pay += (pay ? 2 : 1)) {
+        for (const char* sep : {":", "", "x"}) {
+          std::string in = n + sep + std::string(pay, 'z');
+          SRes m = modelStr(in);
+          bool threw = false; std::string got; size_t endPos = 0;
+          try { size_t pos = 0; got = bencodeParseString(in, pos); endPos = pos; }
+          catch (const asvJSONError&) { threw = true; }
+          ASSERT_MSG((!threw) == m.ok, in.c_str());
+          if (m.ok) {
+            ASSERT_MSG(got == m.bytes, in.c_str());
+            ASSERT_MSG(endPos == m.consumed, in.c_str());
+          }
+        }
+      }
+    }
+    // Exactly at the cap and one past it, with a body long enough to reach.
+    std::string body(asvJSONValue::MAX_STRING_LEN, 'q');
+    {
+      size_t pos = 0;
+      std::string in = std::to_string(asvJSONValue::MAX_STRING_LEN) + ":" + body;
+      ASSERT_EQ(bencodeParseString(in, pos).size(), asvJSONValue::MAX_STRING_LEN);
+    }
+    {
+      std::string in = std::to_string(asvJSONValue::MAX_STRING_LEN + 1) + ":" + body;
+      bool threw = false;
+      try { size_t pos = 0; bencodeParseString(in, pos); }
+      catch (const asvJSONError&) { threw = true; }
+      ASSERT(threw);
+    }
+  }
+  // Signature: exhaustive over short prefixes, so no boundary hides.
+  {
+    const char alpha[] = { 'd', '0', '1', '9', ':', 'a', 'e', 'l', 'i', '-' };
+    const int K = 10;
+    std::vector<std::string> level{ std::string() };
+    for (int len = 1; len <= 5; len++) {
+      std::vector<std::string> next;
+      for (const std::string& p : level)
+        for (int k = 0; k < K; k++) next.push_back(p + std::string(1, alpha[k]));
+      for (const std::string& s : next)
+        ASSERT_MSG(bencodeLooksLikeDictionary(s) == modelSig(s), s.c_str());
+      level.swap(next);
+    }
+    ASSERT(bencodeLooksLikeDictionary(std::string_view("d0:x")));      // empty key
+    ASSERT(bencodeLooksLikeDictionary(std::string_view("d13:announce-list")));  // real .torrent
+    ASSERT(!bencodeLooksLikeDictionary(std::string_view("d01:x")));    // parser would refuse
+  }
+  // Round trip over the values the encoder could get wrong: INT64_MIN is the
+  // only literal whose digits do not fit a positive int64.
+  {
+    const int64_t vals[] = { 0, 1, -1, 9, -9, 10, -10, 99, 100,
+      INT64_MAX, INT64_MIN, INT32_MAX, INT32_MIN,
+      1000000000000000000LL, -1000000000000000000LL,
+      999999999999999999LL, -999999999999999999LL };
+    for (int64_t v : vals) {
+      asvJSON doc;
+      doc.setRoot(asvJSONValue::makeInt(v));
+      std::string text = doc.toBencode();
+      char want[64]; std::snprintf(want, sizeof want, "i%llde", (long long)v);
+      ASSERT_MSG(text == want, text.c_str());   // canonical, no leading zeros
+      asvJSON back;
+      ASSERT_MSG(back.fromBencode(std::string_view(text)), text.c_str());
+      ASSERT(back.getRoot() && back.getRoot()->type == asvJSONValue::Type::INT);
+      ASSERT(back.getRoot()->num == v);
+    }
+  }
+}
+
 TEST(testDateTimeSentinelGuard) {
   // Wave 76: timegm's (time_t)-1 FAILURE SENTINEL. tryParseDateTime used to
   // accept every grammatically valid ISO string and store whatever timegm
@@ -55397,6 +55585,7 @@ RUN(testJsonLinesPrefixModel);
 RUN(testParseErrorPosition);
 RUN(testLimitErrorsNameTheirNumber);
 RUN(testDotenvEscapeUnescapeModel);
+RUN(testBencodePrimitiveModels);
 RUN(testDateTimeSentinelGuard);
 RUN(testCppReaderEscapeSelfConsistency);
 RUN(testYamlDotFormFloats);
